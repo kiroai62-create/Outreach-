@@ -1,0 +1,58 @@
+name: Android APK
+
+# Builds the phone app. Download it from the run's "Artifacts" section.
+# Run it by hand (Actions -> Android APK -> Run workflow) to set the name shown on the phone.
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "App name shown on the phone (letters, digits and spaces)"
+        required: false
+        default: "DevsArun Outreach"
+      client:
+        description: "Client short name, used in the download name (e.g. devsarun)"
+        required: false
+        default: "app"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      # ubuntu-latest already has the Android SDK (ANDROID_HOME); Gradle fetches missing platforms.
+      - name: Set app name
+        if: ${{ inputs.app_name != '' && inputs.app_name != 'DevsArun Outreach' }}
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          case "$APP_NAME" in *[!A-Za-z0-9\ ]*) echo "Use letters, digits and spaces only"; exit 1;; esac
+          sed -i "s|<string name=\"app_name\">.*</string>|<string name=\"app_name\">$APP_NAME</string>|" app/src/main/res/values/strings.xml
+          grep app_name app/src/main/res/values/strings.xml
+      - name: Build
+        run: chmod +x gradlew && ./gradlew --no-daemon :protocol:test :app:testDebugUnitTest :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ format('outreach-{0}', (inputs.client != '' && inputs.client) || 'app') }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+      # A direct download link for the phone: Releases -> "Latest Android app".
+      - name: Publish the APK as the latest release
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk DevsArun-Outreach.apk
+          gh release delete latest --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
+          gh release create latest DevsArun-Outreach.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Latest Android app" --notes "Debug build of the DevsArun Outreach phone app for commit $GITHUB_SHA. Download DevsArun-Outreach.apk on the phone and install it."

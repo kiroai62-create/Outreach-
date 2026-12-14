@@ -1,0 +1,56 @@
+name: Server
+
+on:
+  push:
+    branches: [main]
+    paths: ["server/**", "index.js", "package.json", ".github/workflows/server.yml"]
+  pull_request:
+    paths: ["server/**", "index.js", "package.json", ".github/workflows/server.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+
+  # The same way Bot-Hosting.net runs it: npm install at the repo root, then node index.js.
+  bot-hosting-start:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --omit=dev --no-audit --no-fund
+      - name: Start like the panel and check DevsArun is loaded
+        env:
+          SERVER_PORT: "25565"
+        run: |
+          node index.js > server.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:25565/health && break; sleep 1; done
+          cat server.log
+          KEY=$(cat data/api-key.txt)
+          curl -sf http://127.0.0.1:25565/health | grep -q '"ok":true'
+          curl -sf http://127.0.0.1:25565/v1/auth/status | grep -q '"brandName":"DevsArun"'
+          curl -sf -H "x-api-key: $KEY" http://127.0.0.1:25565/v1/server | grep -q '"saas":false'
+          curl -sf -H "x-api-key: $KEY" http://127.0.0.1:25565/v1/agent | grep -q 'AI calling agent'
+          curl -sf -H "x-api-key: $KEY" http://127.0.0.1:25565/v1/whatsapp/status
+          curl -sf -H "x-api-key: $KEY" http://127.0.0.1:25565/v1/outreach/overview | grep -q '"campaigns":\[\]'
+          echo
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:25565/v1/agent)" = "401"
+          echo "Bot-Hosting style start OK"

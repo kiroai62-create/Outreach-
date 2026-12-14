@@ -1,0 +1,188 @@
+package com.vaaniflow.app.telecom
+
+import android.os.Build
+import android.telecom.Call
+import android.telecom.InCallService
+import android.util.Log
+import com.vaaniflow.app.ai.AiSettings
+import com.vaaniflow.app.audio.CallAudioBridge
+import com.vaaniflow.app.transport.GatewayRuntime
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+
+/**
+ * Sees every call next to the phone's own dialer, which stays the default phone app: it shows the
+ * call screen and rings. Telecom binds this non-UI service because the app holds the
+ * MANAGE_ONGOING_CALLS app-op (Android 12+, granted over adb after the one-time pairing).
+ *
+ *  - Personal calls (the owner answers or dials them) are ordinary calls in the phone's dialer.
+ *  - AI calls (answered or placed by the server, or handed over by the owner with "Give to AI")
+ *    move into background audio processing, so the phone stays silent and the audio streams to
+ *    the server's AI.
+ *
+ * Whether the AI may answer an incoming call is decided on the phone (see [AiSettings]) and sent
+ * to the server with the call's events.
+ */
+class GatewayInCallService : InCallService() {
+    companion object {
+        private const val TAG = "GatewayInCallService"
+        @Volatile var instance: GatewayInCallService? = null
+            private set
+    }
+
+    private val callbacks = mutableMapOf<Call, Call.Callback>()
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        CallNotifier.channels(this)
+    }
+
+    override fun onDestroy() {
+        CallOverlay.hide()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    override fun onCallAdded(call: Call) {
+        super.onCallAdded(call)
+        val entry = CallRegistry.register(call)
+        if (call.details.callDirection == Call.Details.DIRECTION_INCOMING && CallRegistry.androidState(call) == Call.STATE_RINGING) {
+            var decision = AiSettings.decide(this, call)
+            // Nobody can answer for the owner while the phone is offline or unlicensed: just ring.
+            if (decision.aiMayAnswer && (!GatewayRuntime.isConnected() || !com.vaaniflow.app.license.LicenseManager.allowsCalls(this))) {
+                decision = AiSettings.Decision("never", "AI offline: ringing normally")
+            }
+            // The AI couldn't hear the caller (helper down after a reboot without Wi-Fi): just ring.
+            if (decision.aiMayAnswer && com.vaaniflow.app.shell.ShellLauncher.lastKnownRunning == false) {
+                decision = AiSettings.Decision("never", "AI call audio is off: ringing normally")
+            }
+            CallRegistry.setDecision(entry.callId, decision.wire, decision.reason)
+            if (decision.aiMayAnswer) scheduleFallback(entry.callId, decision.wire)
+        }
+        val callback = object : Call.Callback() {
+            override fun onStateChanged(call: Call, state: Int) {
+                if (CallRegistry.androidState(call) == Call.STATE_ACTIVE) CallRegistry.markActive(entry.callId)
+                GatewayRuntime.emitCallState(entry.callId, call)
+                syncCallAudio(entry.callId, call)
+                refresh()
+            }
+
+            override fun onDetailsChanged(call: Call, details: Call.Details) {
+                GatewayRuntime.emitCallState(entry.callId, call)
+                refresh()
+            }
+        }
+        callbacks[call] = callback
+        call.registerCallback(callback)
+
+        GatewayRuntime.emitCallAdded(entry.callId, call)
+        syncCallAudio(entry.callId, call)
+        refresh()
+    }
+
+    override fun onCallRemoved(call: Call) {
+        val callId = CallRegistry.callIdFor(call)
+        callbacks.remove(call)?.let(call::unregisterCallback)
+        if (callId != null) {
+            CallAudioBridge.onCallEnded(callId)
+            // The phone's dialer shows the missed-call notification; the server decides on a callback.
+            GatewayRuntime.emitCallRemoved(callId, call)
+        }
+        CallRegistry.remove(call)
+        super.onCallRemoved(call)
+        refresh()
+    }
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** If the AI hasn't picked up a few seconds after it should have, leave the call to the owner. */
+    private fun scheduleFallback(callId: String, wire: String) {
+        val wait = (if (wire.startsWith("after:")) wire.substringAfter(':').toLongOrNull() ?: 12 else 1) + 7
+        main.postDelayed({
+            val call = CallRegistry.get(callId) ?: return@postDelayed
+            if (CallRegistry.androidState(call) != Call.STATE_RINGING || CallRegistry.isAiOwned(callId)) return@postDelayed
+            CallRegistry.setDecision(callId, "never", "AI didn't answer: ringing for you")
+            refresh()
+        }, wait * 1000)
+    }
+
+    /** The owner gives a ringing or active call to the AI. */
+    fun handToAi(callId: String) {
+        val call = CallRegistry.get(callId) ?: return
+        CallRegistry.markAiOwned(callId, true)
+        CallRegistry.setDecision(callId, "now", "Handed to AI")
+        GatewayRuntime.emitAiRequest(callId, true)
+        syncCallAudio(callId, call)
+        refresh()
+    }
+
+    /** The owner takes a call back from the AI and talks on the phone. */
+    fun takeOver(callId: String) {
+        val call = CallRegistry.get(callId) ?: return
+        CallRegistry.markAiOwned(callId, false)
+        CallRegistry.setDecision(callId, "never", "You took over")
+        GatewayRuntime.emitAiRequest(callId, false)
+        CallAudioBridge.onCallEnded(callId)
+        when (CallRegistry.androidState(call)) {
+            Call.STATE_AUDIO_PROCESSING -> runCatching { exitBackgroundAudioProcessing(call) }
+                .onFailure { Log.w(TAG, "could not bring $callId back to the phone", it) }
+            Call.STATE_RINGING -> call.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
+        }
+        refresh()
+    }
+
+    private fun refresh() {
+        CallNotifier.update(this)
+        CallOverlay.update(this)
+        CallRegistry.notifyChanged()
+    }
+
+    /**
+     * AI calls: once active, move them into background audio processing, so Telecom neither plays
+     * them on the phone nor uses the phone's mic; the audio server streams them to the gateway.
+     * Personal calls are left alone.
+     */
+    private fun syncCallAudio(callId: String, call: Call) {
+        val state = CallRegistry.androidState(call)
+        if (state == Call.STATE_DISCONNECTING || state == Call.STATE_DISCONNECTED) {
+            CallAudioBridge.onCallEnded(callId)
+            return
+        }
+        if (!CallRegistry.isAiOwned(callId)) return
+        when (state) {
+            Call.STATE_ACTIVE -> {
+                val routed = runCatching { enterBackgroundAudioProcessing(call) }
+                    .onFailure { Log.w(TAG, "background audio processing refused for $callId", it) }
+                    .isSuccess
+                if (!routed) {
+                    CallAudioBridge.onCallActive(callId)
+                    return
+                }
+                // Telecom can ignore the request without an error (a phone maker's change, another
+                // call active): stream the call as it is rather than leave the caller in silence.
+                main.postDelayed({
+                    val latest = CallRegistry.get(callId) ?: return@postDelayed
+                    if (CallRegistry.isAiOwned(callId) && CallRegistry.androidState(latest) == Call.STATE_ACTIVE) {
+                        Log.w(TAG, "$callId stayed active; streaming it without background processing")
+                        CallAudioBridge.onCallActive(callId)
+                    }
+                }, 1_500)
+            }
+            Call.STATE_AUDIO_PROCESSING -> CallAudioBridge.onCallActive(callId)
+        }
+    }
+
+    /**
+     * `Call.enterBackgroundAudioProcessing()` is @SystemApi. Telecom (Android 12 to 16) accepts it
+     * from any bound InCallService; the hidden-API exemption lets us call it.
+     */
+    private fun enterBackgroundAudioProcessing(call: Call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) HiddenApiBypass.addHiddenApiExemptions("Landroid/telecom/Call;")
+        Call::class.java.getMethod("enterBackgroundAudioProcessing").invoke(call)
+    }
+
+    private fun exitBackgroundAudioProcessing(call: Call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) HiddenApiBypass.addHiddenApiExemptions("Landroid/telecom/Call;")
+        Call::class.java.getMethod("exitBackgroundAudioProcessing", Boolean::class.javaPrimitiveType).invoke(call, false)
+    }
+}
