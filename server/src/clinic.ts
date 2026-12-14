@@ -39,7 +39,7 @@ SERVICES AND STARTING PRICES (starting prices only; final price depends on the w
 4. Web app / custom software: Rs 18,000 to Rs 60,000+. Portals, dashboards, CRM, booking systems, LMS, SaaS.
 5. Android app (Flutter): Rs 20,000 to Rs 50,000+. Includes help publishing on Google Play.
 6. Chrome extension: Rs 5,000 to Rs 15,000+.
-7. AI agent / chatbot: Rs 8,000 to Rs 30,000+. A website or WhatsApp assistant that answers customers, captures leads and hands over to a human when needed.
+7. AI agent / chatbot: Rs 8,000 to Rs 30,000+. A website or WhatsApp assistant that answers customers, captures leads and hands over to a human when needed. Arun also builds an AI calling agent that answers or makes phone calls for a business in Hindi, sends details on WhatsApp and records every call; price after discussion.
 8. Automation: WhatsApp, SMS, email and business workflows; price after discussion.
 9. SEO, UI/UX design, website redesign, digital marketing, monthly maintenance and support; price after discussion.
 10. AI search visibility (AEO and GEO): helps a business website be understood by AI answer tools. No guarantee of rankings, AI mentions or leads. Price on request.
