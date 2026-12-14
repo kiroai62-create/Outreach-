@@ -68,9 +68,10 @@ Sab kuch **Outreach** page par "Before you start" list mein tick ho jaata hai.
 2. **WhatsApp**: apna number QR se link karein (WhatsApp → Linked devices). Website ka link isi
    number se jaata hai.
 3. **Phones**: Android app install karein (step 6), QR scan karke connect karein.
-4. **Outreach → Your website**: website address check karein aur **Save and read site** dabayein.
+4. **Outreach → Your website**: website address check karein (baad mein `devsarun.tech` karna ho to yahin address badal kar **Save and read site** dabayein: AI ka bola hua address aur WhatsApp ka link dono apne aap naye address par chale jaate hain. Agar WhatsApp message ka link aapne haath se kuch aur set kiya tha to wo nahi badalta) aur **Save and read site** dabayein.
    Agar site padhi nahi gayi (kuch websites bots ko rokti hain) to apni services niche box mein
-   likh dein. AI wahi bolta hai jo aap likhte ho; price kabhi nahi batata.
+   likh dein. Portfolio ki jaankari (services, starting prices, projects) pehle se AI mein bhari hai;
+   price wo tabhi batata hai jab koi puchhe, aur sirf "shuruaat se", final quote kabhi nahi.
 5. **Outreach → New campaign**: CSV chunein, city likhein (jaise `Patna`), **Check file** se dekhein
    kaun se column mile, phir **Create campaign** aur **Start**.
 
@@ -132,7 +133,7 @@ Galat ya duplicate numbers skip ho jaate hain aur **Check file** mein dikhte hai
 - Har call ke baad lead par ye save hota hai: result, kisse baat hui, kis service mein interest, best time, notes,
   poori baatcheet (transcript), aur WhatsApp gaya ya nahi. Campaign ke andar **Download results (CSV)**.
 - Jo "interested" bole aur link call mein nahi gaya, use call ke baad WhatsApp par link apne aap bhej diya jaata hai.
-- AI ko bola gaya hai ki wo apne ko AI assistant bataye (agar koi puchhe), price na bataye, kuch jhooth na bole.
+- AI ko bola gaya hai ki wo apne ko AI assistant bataye (agar koi puchhe), final price ya discount na de, kuch jhooth na bole.
 
 ## 9. Dhyan dein
 

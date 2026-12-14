@@ -975,6 +975,12 @@ export function createApp(deps: AppDependencies) {
       aiReady: () => deps.agents?.configured ?? false,
       transcript: (callId) => deps.agents?.transcript(callId) ?? [],
       defaultCountryCode: () => deps.config.get("whatsappCountryCode") || "91",
+      // The link sent on WhatsApp follows the website address (unless it was set to something else by hand).
+      siteChanged: (before, after) => {
+        const trim = (u: string) => u.replace(/\/+$/, "");
+        const agents = deps.agents;
+        if (agents && (!agents.settings.bookingUrl || trim(agents.settings.bookingUrl) === trim(before))) agents.updateSettings({ bookingUrl: after });
+      },
       errorBody,
     });
   }

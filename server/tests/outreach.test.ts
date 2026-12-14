@@ -267,6 +267,7 @@ describe("outreach bridge and website text", () => {
     sk.update({ manual: "We do websites." });
     await sk.refresh();
     assert.match(sk.forPrompt(), /We do websites/);
+    assert.match(sk.forPrompt(), /Say it aloud as "devsarun dot io"/);
     assert.match(sk.forPrompt(), /We build websites and AI calling/);
     const failing = new SiteKnowledge(settings, "https://devsarun.io", async () => new Response("", { status: 403 }));
     await failing.refresh();

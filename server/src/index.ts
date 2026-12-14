@@ -27,7 +27,7 @@ const gateway = createGatewayServer({
   whatsappApiSecret: process.env.WHATSAPP_API_SECRET,
   saas,
   // This deployment speaks for DevsArun (calls and WhatsApp) unless CLINIC=none (or the SaaS is on).
-  clinic: saas || otherClient || process.env.CLINIC === "none" ? undefined : DEVSARUN,
+  clinic: saas || otherClient || process.env.CLINIC === "none" ? undefined : { ...DEVSARUN, bookingUrl: process.env.SITE_URL?.trim() || DEVSARUN.bookingUrl },
   siteUrl: process.env.SITE_URL,
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,
   razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET,

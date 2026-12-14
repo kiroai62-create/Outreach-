@@ -15,6 +15,8 @@ export interface OutreachRouteDeps {
   aiReady(): boolean;
   transcript(callId: string): { role: string; text: string; at: string }[];
   defaultCountryCode(): string;
+  /** The website address changed: places that still carry the old address follow it. */
+  siteChanged(before: string, after: string): void;
   errorBody(code: string, message: string): unknown;
 }
 
@@ -231,7 +233,10 @@ export function registerOutreachRoutes(app: Express, deps: OutreachRouteDeps): v
     }
     const before = site.view().url;
     site.update({ url: typeof body.url === "string" ? body.url : undefined, manual: typeof body.manual === "string" ? body.manual : undefined });
-    if (site.view().url !== before) await site.refresh().catch(() => undefined);
+    if (site.view().url !== before) {
+      deps.siteChanged(before, site.view().url);
+      await site.refresh().catch(() => undefined);
+    }
     response.json({ site: siteView() });
   });
 

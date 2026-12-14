@@ -108,6 +108,15 @@ export async function readSite(url: string, fetcher: Fetcher = fetch): Promise<S
   return result;
 }
 
+/** "https://www.devsarun.tech/" is said as "devsarun dot tech". */
+export function spokenAddress(url: string): string {
+  try {
+    return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.replace(/^www\./, "").replace(/\./g, " dot ");
+  } catch {
+    return url;
+  }
+}
+
 interface SavedSite {
   url: string;
   /** Services and facts typed in by hand; always used, whatever the site gave. */
@@ -155,7 +164,7 @@ export class SiteKnowledge {
   /** The text given to the AI: your own notes first, then what the site says. */
   forPrompt(): string {
     const s = this.saved();
-    const parts: string[] = [];
+    const parts: string[] = [`Website address: ${s.url}. Say it aloud as "${spokenAddress(s.url)}".`];
     if (s.manual.trim()) parts.push(`Notes from the owner about the services:\n${s.manual.trim()}`);
     if (s.snapshot?.text.trim()) parts.push(`Text read from ${s.url} (reference only):\n${s.snapshot.text.trim()}`);
     return parts.join("\n\n");

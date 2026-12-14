@@ -19,14 +19,15 @@ describe("DevsArun outreach deployment", () => {
     const agent = (await request(http).get("/v1/agent").set(root).expect(200)).body.settings;
     expect(agent).toMatchObject({ mode: "receptionist", autoAnswer: true, businessName: "DevsArun", ownerName: "Arun", bookingUrl: "https://devsarun.io", voice: "Kore" });
     expect(agent.about).toContain("AI calling agent");
-    expect(agent.about).toContain("Never quote a price");
+    expect(agent.about).toContain("Never give a final price");
+    expect(agent.about).toContain("Rs 3,500");
 
     const callPrompt = buildInstructions({ mode: "receptionist", businessName: agent.businessName, ownerName: agent.ownerName, about: agent.about, sendBookingLink: true });
     expect(callPrompt).toContain("receptionist of DevsArun");
     expect(callPrompt).not.toContain("TODO");
 
     const wa = gateway.whatsapp.settings("default");
-    expect(wa.instructions).toContain("Never quote any price");
+    expect(wa.instructions).toContain("Never give a final price");
     expect(wa.quickReplies.length).toBeGreaterThan(0);
     const waPrompt = systemPrompt({ name: agent.businessName, about: agent.about, bookingUrl: agent.bookingUrl, instructions: wa.instructions }, { id: "c", jid: "j", phone: "919812345678" } as never);
     expect(waPrompt).toContain("WhatsApp assistant of DevsArun");
