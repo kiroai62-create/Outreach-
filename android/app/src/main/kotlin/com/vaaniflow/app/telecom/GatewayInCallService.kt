@@ -155,20 +155,24 @@ class GatewayInCallService : InCallService() {
                     .onFailure { Log.w(TAG, "background audio processing refused for $callId", it) }
                     .isSuccess
                 if (!routed) {
-                    CallAudioBridge.onCallActive(callId)
+                    // The phone plays an ordinary call: the helper mutes the handset while the AI talks.
+                    CallAudioBridge.onCallActive(callId, foreground = true)
                     return
                 }
                 // Telecom can ignore the request without an error (a phone maker's change, another
-                // call active): stream the call as it is rather than leave the caller in silence.
+                // call active). Ask once more, and meanwhile stream the call as it is (handset
+                // muted) rather than leave the caller in silence. If the call does move into
+                // background processing later, the helper switches over and unmutes.
                 main.postDelayed({
                     val latest = CallRegistry.get(callId) ?: return@postDelayed
                     if (CallRegistry.isAiOwned(callId) && CallRegistry.androidState(latest) == Call.STATE_ACTIVE) {
-                        Log.w(TAG, "$callId stayed active; streaming it without background processing")
-                        CallAudioBridge.onCallActive(callId)
+                        Log.w(TAG, "$callId stayed active; asking again and streaming it with the handset muted")
+                        runCatching { enterBackgroundAudioProcessing(latest) }
+                        CallAudioBridge.onCallActive(callId, foreground = true)
                     }
                 }, 1_500)
             }
-            Call.STATE_AUDIO_PROCESSING -> CallAudioBridge.onCallActive(callId)
+            Call.STATE_AUDIO_PROCESSING -> CallAudioBridge.onCallActive(callId, foreground = false)
         }
     }
 

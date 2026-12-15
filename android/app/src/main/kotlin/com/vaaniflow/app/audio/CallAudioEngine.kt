@@ -10,6 +10,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.vaaniflow.protocol.MediaStream
 import okhttp3.OkHttpClient
@@ -26,16 +27,42 @@ import java.util.concurrent.TimeUnit
  * Runs in the shell-UID server process (CAPTURE_AUDIO_OUTPUT + MODIFY_PHONE_STATE). Captures
  * VOICE_DOWNLINK (remote party), plays agent audio into the TELEPHONY output (call uplink) and
  * exchanges both directly with the gateway media WebSocket. Validated on Vivo V40 / Android 16.
+ *
+ * A call can run in two ways:
+ *  - background audio processing (the normal case): Telecom plays nothing on the phone;
+ *  - foreground: the phone refused background processing and kept an ordinary call. The phone
+ *    would then play the caller on its earpiece or loudspeaker, so [HandsetMuter] mutes it.
+ *
+ * Audio must not stop in the middle of a call, so the capture and the playback heal themselves:
+ * a read or write error, a capture that stops delivering, a playback that stops moving, or the
+ * call changing between the two ways above rebuilds that side, while the media WebSocket stays.
  */
 class CallAudioEngine(private val context: Context?) {
-    data class Target(val callId: String, val mediaUrl: String, val deviceId: String, val deviceToken: String)
+    data class Target(
+        val callId: String,
+        val mediaUrl: String,
+        val deviceId: String,
+        val deviceToken: String,
+        /** The call stayed an ordinary call: the phone would play it out loud unless muted. */
+        val foreground: Boolean = false,
+    )
 
-    private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder()
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .build()
+    private val muter = HandsetMuter(context)
+
+    @Volatile
     private var session: Session? = null
 
     @Synchronized
     fun start(target: Target) {
-        if (session?.target?.callId == target.callId) return
+        val current = session
+        if (current?.target?.callId == target.callId) {
+            current.setForeground(target.foreground)
+            return
+        }
         stop()
         session = Session(target).also(Session::start)
     }
@@ -44,43 +71,76 @@ class CallAudioEngine(private val context: Context?) {
     fun stop(callId: String? = null) {
         val current = session ?: return
         if (callId != null && current.target.callId != callId) return
-        current.close()
         session = null
+        current.close()
     }
 
-    @Synchronized
+    /** Not synchronized: a ping must answer at once, even while a call starts or stops. */
     fun activeCallId(): String? = session?.target?.callId
 
     private inner class Session(val target: Target) : WebSocketListener() {
-        private val record = buildRecord()
-        private val track = buildTrack()
+        private val recordLock = Any()
+        private val trackLock = Any()
+        @Volatile private var record: AudioRecord = buildRecord()
+        @Volatile private var track: AudioTrack = buildTrack()
         private val playbackQueue = LinkedBlockingQueue<ByteArray>()
 
-        @Volatile
-        private var running = true
+        @Volatile private var running = true
+        @Volatile private var socket: WebSocket? = null
+        @Volatile private var foreground = target.foreground
+        @Volatile private var rebuildRecord = false
+        @Volatile private var rebuildTrack = false
+        @Volatile private var clearRequested = false
+        @Volatile private var lastCaptureAt = SystemClock.elapsedRealtime()
+        @Volatile private var framesWritten = 0L
 
-        @Volatile
-        private var socket: WebSocket? = null
+        /** Muting is applied a moment after the call starts, once the caller has been heard. */
+        @Volatile private var muteDueAt = 0L
+        @Volatile private var mutedAt = 0L
+        @Volatile private var heardUnmuted = false
+        @Volatile private var lastSoundAt = 0L
         private val threads = mutableListOf<Thread>()
 
         fun start() {
             record.startRecording()
             track.play()
-            Log.i(TAG, "audio started for ${target.callId}; playback routed to type=${track.routedDevice?.type}")
+            Log.i(TAG, "audio started for ${target.callId} (foreground=$foreground); playback routed to type=${track.routedDevice?.type}")
             threads += thread("capture", ::captureLoop)
             threads += thread("playback", ::playbackLoop)
+            threads += thread("watchdog", ::watchdogLoop)
             connect()
+            applyMode()
+        }
+
+        /** The call moved between background processing and an ordinary call. */
+        fun setForeground(value: Boolean) {
+            if (value == foreground) return
+            foreground = value
+            Log.i(TAG, "${target.callId}: call is now ${if (value) "an ordinary call" else "in background processing"}; rebuilding audio")
+            applyMode()
+            requestRecordRebuild()
+            requestTrackRebuild()
+        }
+
+        private fun applyMode() {
+            if (foreground) {
+                if (!muter.active) muteDueAt = SystemClock.elapsedRealtime() + MUTE_DELAY_MS
+            } else {
+                muteDueAt = 0
+                muter.restore()
+            }
         }
 
         fun close() {
             running = false
+            muter.restore()
             socket?.close(1000, "call_ended")
             threads.forEach(Thread::interrupt)
-            runCatching { record.stop() }
-            runCatching { track.stop() }
+            synchronized(recordLock) { runCatching { record.stop() } }
+            synchronized(trackLock) { runCatching { track.pause(); track.flush(); track.stop() } }
             threads.forEach { it.join(500) }
-            record.release()
-            track.release()
+            synchronized(recordLock) { runCatching { record.release() } }
+            synchronized(trackLock) { runCatching { track.release() } }
             Log.i(TAG, "audio stopped for ${target.callId}")
         }
 
@@ -94,23 +154,70 @@ class CallAudioEngine(private val context: Context?) {
             socket = client.newWebSocket(request, this)
         }
 
-        /** Phone -> gateway: remote party audio in 20 ms frames (dropped while disconnected). */
+        // ---- capture: phone -> gateway, the remote party in 20 ms frames ----
+
         private fun captureLoop() {
             val frame = ByteArray(MediaStream.FRAME_BYTES)
+            var failures = 0
             while (running) {
+                if (rebuildRecord) {
+                    rebuildRecord = false
+                    if (!replaceRecord()) {
+                        failures++
+                        rebuildRecord = true
+                        if (!pause(backoff(failures))) return
+                        continue
+                    }
+                }
                 var read = 0
-                while (read < frame.size && running) {
-                    val n = record.read(frame, read, frame.size - read)
-                    if (n <= 0) return
+                var broken = false
+                while (read < frame.size && running && !rebuildRecord) {
+                    val n = runCatching { record.read(frame, read, frame.size - read) }.getOrDefault(-1)
+                    if (n <= 0) {
+                        broken = true
+                        break
+                    }
                     read += n
+                }
+                if (!running) return
+                if (rebuildRecord) continue
+                if (broken) {
+                    failures++
+                    Log.w(TAG, "${target.callId}: capture stopped (try $failures); restarting it")
+                    rebuildRecord = true
+                    if (!pause(backoff(failures))) return
+                    continue
+                }
+                failures = 0
+                val now = SystemClock.elapsedRealtime()
+                lastCaptureAt = now
+                if (hasSound(frame)) {
+                    lastSoundAt = now
+                    if (!muter.active) heardUnmuted = true
                 }
                 socket?.send(frame.toByteString(0, read))
             }
         }
 
-        /** Set by the network thread; the playback thread empties the track (barge-in). */
-        @Volatile
-        private var clearRequested = false
+        private fun replaceRecord(): Boolean = synchronized(recordLock) {
+            runCatching { record.stop() }
+            runCatching { record.release() }
+            runCatching {
+                val fresh = buildRecord()
+                fresh.startRecording()
+                record = fresh
+                lastCaptureAt = SystemClock.elapsedRealtime()
+                Log.i(TAG, "${target.callId}: capture restarted")
+            }.onFailure { Log.w(TAG, "${target.callId}: capture restart failed", it) }.isSuccess
+        }
+
+        private fun requestRecordRebuild() {
+            rebuildRecord = true
+            // A blocked read returns once the record is stopped.
+            synchronized(recordLock) { runCatching { record.stop() } }
+        }
+
+        // ---- playback: gateway -> phone, the agent's voice into the call ----
 
         /**
          * Agent audio arrives in bursts with gaps (network jitter between the phone and the
@@ -124,26 +231,47 @@ class CallAudioEngine(private val context: Context?) {
             var pendingBytes = 0
             var bufferingSince = 0L
             var buffering = true
-            var framesWritten = 0L
+            var failures = 0
             fun write(chunk: ByteArray) {
-                track.write(chunk, 0, chunk.size)
-                framesWritten += chunk.size / 2
+                val written = runCatching { track.write(chunk, 0, chunk.size) }.getOrDefault(-1)
+                if (written < 0) {
+                    if (!rebuildTrack) Log.w(TAG, "${target.callId}: playback write failed ($written); restarting it")
+                    rebuildTrack = true
+                    return
+                }
+                framesWritten += written / 2
             }
             fun release() {
-                while (pending.isNotEmpty()) write(pending.removeFirst())
+                while (pending.isNotEmpty() && !rebuildTrack) write(pending.removeFirst())
+                pending.clear()
                 pendingBytes = 0
                 buffering = false
             }
             while (running) {
+                if (rebuildTrack) {
+                    rebuildTrack = false
+                    pending.clear()
+                    pendingBytes = 0
+                    buffering = true
+                    if (!replaceTrack()) {
+                        failures++
+                        rebuildTrack = true
+                        if (!pause(backoff(failures))) return
+                        continue
+                    }
+                    failures = 0
+                }
                 if (clearRequested) {
                     clearRequested = false
                     playbackQueue.clear()
                     pending.clear()
                     pendingBytes = 0
-                    runCatching {
-                        track.pause()
-                        track.flush()
-                        track.play()
+                    synchronized(trackLock) {
+                        runCatching {
+                            track.pause()
+                            track.flush()
+                            track.play()
+                        }
                     }
                     framesWritten = 0
                     buffering = true
@@ -153,7 +281,7 @@ class CallAudioEngine(private val context: Context?) {
                 } catch (_: InterruptedException) {
                     return
                 }
-                val now = android.os.SystemClock.elapsedRealtime()
+                val now = SystemClock.elapsedRealtime()
                 if (chunk != null) {
                     if (!buffering) {
                         write(chunk)
@@ -166,16 +294,89 @@ class CallAudioEngine(private val context: Context?) {
                 } else if (buffering) {
                     // A short phrase that never fills the buffer still plays.
                     if (pending.isNotEmpty() && now - bufferingSince >= PREBUFFER_MAX_WAIT_MS) release()
-                } else {
-                    val queued = framesWritten - (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
-                    if (queued < UNDERRUN_FRAMES) buffering = true
+                } else if (queuedFrames() < UNDERRUN_FRAMES) {
+                    buffering = true
                 }
             }
         }
 
+        private fun queuedFrames(): Long =
+            framesWritten - (runCatching { track.playbackHeadPosition.toLong() }.getOrDefault(0L) and 0xFFFFFFFFL)
+
+        private fun replaceTrack(): Boolean = synchronized(trackLock) {
+            runCatching { track.pause(); track.flush(); track.stop() }
+            runCatching { track.release() }
+            runCatching {
+                val fresh = buildTrack()
+                fresh.play()
+                track = fresh
+                framesWritten = 0
+                Log.i(TAG, "${target.callId}: playback restarted; routed to type=${fresh.routedDevice?.type}")
+            }.onFailure { Log.w(TAG, "${target.callId}: playback restart failed", it) }.isSuccess
+        }
+
+        private fun requestTrackRebuild() {
+            rebuildTrack = true
+            // A blocked write returns once the track is paused.
+            synchronized(trackLock) { runCatching { track.pause(); track.flush() } }
+        }
+
+        // ---- watchdog ----
+
+        /**
+         * Notices what an error code doesn't report: a capture that stops delivering frames, a
+         * playback that stops moving, a call volume turned back up, and muting that silenced
+         * the caller for the AI too.
+         */
+        private fun watchdogLoop() {
+            var lastHead = -1L
+            var headStuckSince = 0L
+            while (running) {
+                if (!pause(WATCHDOG_MS)) return
+                val now = SystemClock.elapsedRealtime()
+
+                if (!rebuildRecord && now - lastCaptureAt > CAPTURE_STALL_MS) {
+                    Log.w(TAG, "${target.callId}: no caller audio for ${now - lastCaptureAt} ms; restarting capture")
+                    lastCaptureAt = now
+                    requestRecordRebuild()
+                }
+
+                val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(-1L)
+                val queued = framesWritten - head
+                if (head == lastHead && queued > UNDERRUN_FRAMES && !rebuildTrack && !clearRequested) {
+                    if (headStuckSince == 0L) headStuckSince = now
+                    if (now - headStuckSince > PLAYBACK_STALL_MS) {
+                        Log.w(TAG, "${target.callId}: playback stuck for ${now - headStuckSince} ms; restarting it")
+                        headStuckSince = 0L
+                        requestTrackRebuild()
+                    }
+                } else headStuckSince = 0L
+                lastHead = head
+
+                if (foreground) {
+                    if (muteDueAt != 0L && now >= muteDueAt && !muter.active) {
+                        muteDueAt = 0L
+                        if (muter.mute()) mutedAt = now
+                    } else if (muter.active) {
+                        muter.keep()
+                        // The caller turned into digital silence right when we muted: this phone
+                        // takes capture after the volume. The AI must hear, so undo the muting.
+                        val quietFor = now - maxOf(lastSoundAt, mutedAt)
+                        val limit = if (heardUnmuted) SILENT_AFTER_MUTE_MS else SILENT_AFTER_MUTE_UNHEARD_MS
+                        if (mutedAt != 0L && quietFor > limit) muter.giveUp()
+                    }
+                }
+            }
+        }
+
+        // ---- media WebSocket ----
+
         /** Gateway -> phone: agent audio queued for injection. */
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            if (running) playbackQueue.offer(bytes.toByteArray())
+            if (!running) return
+            playbackQueue.offer(bytes.toByteArray())
+            // A playback that cannot keep up must not grow without end: keep the newest audio.
+            while (playbackQueue.size > MAX_QUEUED_CHUNKS) playbackQueue.poll()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -201,6 +402,15 @@ class CallAudioEngine(private val context: Context?) {
                 connect()
             }.start()
         }
+
+        private fun pause(ms: Long): Boolean = try {
+            Thread.sleep(ms)
+            running
+        } catch (_: InterruptedException) {
+            false
+        }
+
+        private fun backoff(failures: Int): Long = minOf(1_000L, 100L * failures)
 
         private fun thread(name: String, body: () -> Unit) =
             Thread({ runCatching(body).onFailure { Log.w(TAG, "$name loop ended", it) } }, "callaudio-$name")
@@ -264,12 +474,28 @@ class CallAudioEngine(private val context: Context?) {
         const val PREBUFFER_MAX_WAIT_MS = 320L
         /** Less than 20 ms left in the track: it is about to run dry. */
         const val UNDERRUN_FRAMES = MediaStream.SAMPLE_RATE / 50
+        /** About 30 s of agent audio; more means playback is stuck. */
+        const val MAX_QUEUED_CHUNKS = 1_500
+
+        const val WATCHDOG_MS = 500L
+        const val CAPTURE_STALL_MS = 2_500L
+        const val PLAYBACK_STALL_MS = 2_000L
+        /** Mute a moment after the call starts, so the caller's first words show capture works. */
+        const val MUTE_DELAY_MS = 1_500L
+        const val SILENT_AFTER_MUTE_MS = 6_000L
+        const val SILENT_AFTER_MUTE_UNHEARD_MS = 12_000L
 
         fun pcmFormat(channelMask: Int): AudioFormat = AudioFormat.Builder()
             .setSampleRate(MediaStream.SAMPLE_RATE)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(channelMask)
             .build()
+
+        /** Any non-zero sample. A muted path gives exact digital zeros; a real line never does. */
+        fun hasSound(frame: ByteArray): Boolean {
+            for (b in frame) if (b.toInt() != 0) return true
+            return false
+        }
 
         fun telephonyOutput(): AudioDeviceInfo? {
             val getDevices = AudioManager::class.java

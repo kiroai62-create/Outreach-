@@ -238,6 +238,14 @@ export class AgentManager {
     if (call.state === "active") this.startAgent(call);
   }
 
+  /** Tells the AI on a call something mid-call. False when no AI is talking on that call. */
+  cue(callId: string, text: string): boolean {
+    const agent = this.agents.get(callId);
+    if (!agent || agent.status !== "live") return false;
+    agent.cue(text);
+    return true;
+  }
+
   /** A call placed by a campaign: the AI takes it as soon as the person answers. */
   requestAgent(callId: string): void {
     this.requested.add(callId);

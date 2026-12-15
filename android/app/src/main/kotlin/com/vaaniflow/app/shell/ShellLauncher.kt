@@ -181,7 +181,12 @@ object ShellLauncher {
 
     private fun launch(context: Context, tryOffline: Boolean): Result {
         val client = ShellClient(context)
-        if (client.isRunning()) return Result.Running
+        // One missed ping (a busy phone, the helper starting a call) must not kill a helper that
+        // is streaming a call: the relaunch below stops the running one first.
+        for (attempt in 0 until 3) {
+            if (client.isRunning()) return Result.Running
+            if (attempt < 2) Thread.sleep(400)
+        }
         if (!isPaired(context)) return Result.PairingRequired
 
         val adb = GatewayAdbManager.get(context)

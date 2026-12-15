@@ -15,7 +15,7 @@ import kotlin.system.exitProcess
  *
  * Control protocol: one JSON object per line on 127.0.0.1:<port>, each carrying the token.
  *   {"op":"ping"} -> {"ok":true,"uid":2000,"version":N,"callId":...}
- *   {"op":"start","callId","mediaUrl","deviceId","deviceToken"} / {"op":"stop","callId"} / {"op":"exit"}
+ *   {"op":"start","callId","mediaUrl","deviceId","deviceToken","foreground"} / {"op":"stop","callId"} / {"op":"exit"}
  */
 object ShellServerMain {
     private const val TAG = "VaaniFlowShell"
@@ -29,6 +29,8 @@ object ShellServerMain {
         val context = runCatching { ShellRuntime.install() }
             .onFailure { Log.e(TAG, "shell context unavailable", it) }
             .getOrNull()
+        // A helper killed mid-call may have left the call volume muted.
+        runCatching { com.vaaniflow.app.audio.HandsetMuter.restoreLeftover(context) }
         val engine = CallAudioEngine(context)
         val server = try {
             ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"))
@@ -69,6 +71,7 @@ object ShellServerMain {
                     mediaUrl = request.getString("mediaUrl"),
                     deviceId = request.getString("deviceId"),
                     deviceToken = request.getString("deviceToken"),
+                    foreground = request.optBoolean("foreground", false),
                 ),
             )
             "stop" -> engine.stop(request.optString("callId").takeIf { it.isNotEmpty() })

@@ -239,6 +239,11 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
       return call.id;
     },
     hangup: (deviceId, callId) => void deviceHub.send(deviceId, { action: "hangup", callId }),
+    wrapUp: (callId) =>
+      void agents.cue(
+        callId,
+        `[About a minute is left for this call. Finish politely now: in one or two sentences agree the next step (WhatsApp details or a time for ${agents.settings.ownerName || "the owner"} to call), call record_outcome, say a warm goodbye and call end_call. Do not start a new topic.]`,
+      ),
     getCall: (callId) => state.getCall(callId),
   });
   if (options.dataDir) {

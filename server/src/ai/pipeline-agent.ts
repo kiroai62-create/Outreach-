@@ -1,4 +1,4 @@
-import { WebSocket, type RawData } from "ws";
+import { MediaLink } from "../agent/media-link.js";
 import type { AgentMessage, AgentStatus, CallAgentOptions, TranscriptLine } from "../agent/gemini-call-agent.js";
 import { buildInstructions, openingCue } from "../agent/gemini-call-agent.js";
 import { PHONE_RATE, rms } from "./audio.js";
@@ -15,10 +15,13 @@ import type { AiRouter, ChatMessage, ChatTool, ProviderConfig } from "./router.j
 const FRAME_BYTES = 640; // 20 ms
 const START_FRAMES = 3;
 const END_SILENCE_FRAMES = 35;
-const BARGE_IN_FRAMES = 15;
+const BARGE_IN_FRAMES = 25;
 const PRE_ROLL_FRAMES = 15;
 const MAX_UTTERANCE_FRAMES = 20 * 50;
 const MIN_LEVEL = 450;
+/** Quiet line: ask if they can hear after this long, end politely after MAX_NUDGES tries. */
+const QUIET_NUDGE_MS = 10_000;
+const MAX_NUDGES = 3;
 
 export class PipelineCallAgent {
   status: AgentStatus = "connecting";
@@ -28,7 +31,10 @@ export class PipelineCallAgent {
   /** Which providers answered, for the call's status. */
   lastProvider?: string;
 
-  private media?: WebSocket;
+  private media?: MediaLink;
+  private quietTimer?: NodeJS.Timeout;
+  private lastCallerAt = 0;
+  private nudges = 0;
   private closed = false;
   private live = false;
   private hangupRequested = false;
@@ -58,28 +64,51 @@ export class PipelineCallAgent {
   }
 
   async start(): Promise<void> {
-    const ws = new WebSocket(this.options.mediaUrl, { headers: { "x-api-key": this.options.apiKey } });
-    this.media = ws;
-    ws.on("message", (data: RawData, isBinary) => {
-      if (isBinary) {
-        if (this.live) this.onAudio(data as Buffer);
-        return;
-      }
-      let control: { type?: string } = {};
-      try {
-        control = JSON.parse(data.toString()) as { type?: string };
-      } catch {
-        return;
-      }
-      if (control.type === "start" && !this.live) {
+    this.media = new MediaLink({
+      url: this.options.mediaUrl,
+      apiKey: this.options.apiKey,
+      onStart: (resumed) => {
         this.live = true;
         this.status = "live";
-        void this.respond(this.options.history?.length ? "[The line was switched to you during the call. Continue from the conversation so far without greeting again; if the caller was waiting, say sorry for the pause in a few words.]" : openingCue(this.options, this.callerHint()), false);
-      }
-      if (control.type === "stop") this.stop();
+        this.lastCallerAt = Date.now();
+        if (!resumed) {
+          void this.respond(this.options.history?.length ? "[The line was switched to you during the call. Continue from the conversation so far without greeting again; if the caller was waiting, say sorry for the pause in a few words.]" : openingCue(this.options, this.callerHint()), false);
+        }
+      },
+      onAudio: (pcm) => {
+        if (this.live) this.onAudio(pcm);
+      },
+      onPause: () => {
+        this.live = false;
+      },
+      onGone: (reason) => this.fail(new Error(reason)),
+      log: (m) => console.warn(`pipeline ${this.options.callId}: ${m}`),
     });
-    ws.on("close", () => this.stop());
-    ws.on("error", (error) => this.fail(error));
+    this.media.connect();
+    this.quietTimer = setInterval(() => this.checkQuiet(), 1_000);
+    this.quietTimer.unref?.();
+  }
+
+  /** Tells the model something mid-call (for example: time is almost up, wrap up politely). */
+  cue(text: string): void {
+    if (this.closed || this.hangupRequested || this.busy) return;
+    void this.respond(text, false);
+  }
+
+  /** A caller who says nothing would sit in silence: ask if they can hear, then end politely. */
+  private checkQuiet(): void {
+    if (this.closed || this.hangupRequested || !this.live || this.busy || this.speaking) return;
+    const now = Date.now();
+    if (now < this.playbackEndsAt + 1_000) return;
+    if (now - Math.max(this.lastCallerAt, this.playbackEndsAt) < QUIET_NUDGE_MS) return;
+    this.nudges++;
+    this.lastCallerAt = now;
+    if (this.nudges < MAX_NUDGES) {
+      this.cue("[The line has been quiet for a while. Ask once, briefly and politely, whether they can hear you. Do not repeat your whole message.]");
+    } else {
+      const record = this.options.mode === "outreach" && this.options.onOutcome ? " Call record_outcome with no_decision first." : "";
+      this.cue(`[No reply for a long time. Say politely in one sentence that the line seems unclear and you will try later, then end the call.${record} Then call end_call.]`);
+    }
   }
 
   stop(): void {
@@ -87,6 +116,7 @@ export class PipelineCallAgent {
     this.closed = true;
     this.generation++;
     if (this.status !== "error") this.status = "ended";
+    clearInterval(this.quietTimer);
     this.media?.close();
     this.options.onEnded();
   }
@@ -108,6 +138,8 @@ export class PipelineCallAgent {
       if (this.preRoll.length > PRE_ROLL_FRAMES) this.preRoll.shift();
       this.voiced = voice ? this.voiced + 1 : 0;
       const agentTalking = Date.now() < this.playbackEndsAt;
+      // Talking over the AI must be clearly louder than the line's noise to cut it off.
+      if (agentTalking && level < threshold * 1.6) this.voiced = 0;
       if (this.voiced >= (agentTalking ? BARGE_IN_FRAMES : START_FRAMES)) {
         this.speaking = true;
         this.silent = 0;
@@ -137,6 +169,8 @@ export class PipelineCallAgent {
       return this.onProviderError(error);
     }
     if (!text || /^[\s.,!?…-]*$/.test(text)) return;
+    this.lastCallerAt = Date.now();
+    this.nudges = 0;
     this.append("caller", text);
     if (this.busy) {
       // The caller kept talking: answer everything together once the current reply is cut.
@@ -212,10 +246,9 @@ export class PipelineCallAgent {
   }
 
   private play(pcm: Buffer): void {
-    if (this.media?.readyState !== WebSocket.OPEN) return;
+    if (!this.media?.isLive) return;
     for (let i = 0; i < pcm.length; i += FRAME_BYTES) {
-      const frame = pcm.subarray(i, i + FRAME_BYTES);
-      this.media.send(frame, { binary: true });
+      this.media.send(pcm.subarray(i, i + FRAME_BYTES));
     }
     this.playbackEndsAt = Math.max(this.playbackEndsAt, Date.now()) + (pcm.length / 2 / PHONE_RATE) * 1000;
   }
@@ -223,7 +256,7 @@ export class PipelineCallAgent {
   private interrupt(): void {
     this.generation++;
     this.playbackEndsAt = Date.now();
-    if (this.media?.readyState === WebSocket.OPEN) this.media.send(JSON.stringify({ type: "clear" }));
+    this.media?.sendControl({ type: "clear" });
   }
 
   /**

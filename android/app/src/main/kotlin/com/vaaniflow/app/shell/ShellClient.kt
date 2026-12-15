@@ -28,14 +28,16 @@ class ShellClient(context: Context) {
 
     fun isRunning(): Boolean = ping() != null
 
-    fun start(callId: String, mediaUrl: String, deviceId: String, deviceToken: String): JSONObject? =
+    /** [foreground]: the call stayed an ordinary call, so the helper also keeps the handset silent. */
+    fun start(callId: String, mediaUrl: String, deviceId: String, deviceToken: String, foreground: Boolean = false): JSONObject? =
         request(
             JSONObject()
                 .put("op", "start")
                 .put("callId", callId)
                 .put("mediaUrl", mediaUrl)
                 .put("deviceId", deviceId)
-                .put("deviceToken", deviceToken),
+                .put("deviceToken", deviceToken)
+                .put("foreground", foreground),
         )
 
     fun stop(callId: String): JSONObject? = request(JSONObject().put("op", "stop").put("callId", callId))

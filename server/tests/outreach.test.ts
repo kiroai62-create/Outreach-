@@ -102,6 +102,7 @@ function dialerSetup() {
   const t = { now: new Date("2026-12-14T05:30:00Z") };
   const calls = new Map<string, any>();
   const placed: { deviceId: string; to: string; meta: any; id: string }[] = [];
+  const wrapped: string[] = [];
   let busy = false;
   let connected = true;
   const dialer = new OutreachDialer({
@@ -118,10 +119,11 @@ function dialerSetup() {
       calls.get(id).hung = true;
     },
     getCall: (id) => calls.get(id),
+    wrapUp: (id) => void wrapped.push(id),
     now: () => t.now,
     log: () => {},
   });
-  return { ...ctx, calls, placed, dialer, t, setBusy: (v: boolean) => (busy = v), setConnected: (v: boolean) => (connected = v) };
+  return { ...ctx, calls, placed, wrapped, dialer, t, setBusy: (v: boolean) => (busy = v), setConnected: (v: boolean) => (connected = v) };
 }
 
 describe("outreach dialer", () => {
@@ -208,7 +210,7 @@ describe("outreach dialer", () => {
     assert.equal(x.store.getCampaign(x.campaign.id)!.status, "completed");
   });
 
-  it("retries an instant hang-up, reschedules 'call back later', and cuts long calls", () => {
+  it("retries an instant hang-up, reschedules 'call back later', and asks the AI to wrap up before cutting a long call", () => {
     const x = dialerSetup();
     x.store.setCampaignStatus(x.campaign.id, "running");
     x.dialer.tick();
@@ -219,9 +221,17 @@ describe("outreach dialer", () => {
     x.dialer.tick();
     const bridge = createOutreachBridge(x.store, () => "");
     x.calls.set("call2", { state: "active", createdAt: x.t.now.toISOString(), answeredAt: x.t.now.toISOString() });
-    x.t.now = new Date(x.t.now.getTime() + 301_000);
+    x.t.now = new Date(x.t.now.getTime() + 440_000);
     x.dialer.tick();
-    assert.equal(x.calls.get("call2").hung, true, "cut at the maximum call length");
+    assert.deepEqual(x.wrapped, ["call2"], "the AI is asked to finish politely 45 s before the limit");
+    assert.equal(x.calls.get("call2").hung, undefined, "not cut yet");
+    x.t.now = new Date(x.t.now.getTime() + 30_000);
+    x.dialer.tick();
+    assert.deepEqual(x.wrapped, ["call2"], "asked only once");
+    assert.equal(x.calls.get("call2").hung, undefined, "still in the grace time after the limit");
+    x.t.now = new Date(x.t.now.getTime() + 45_000);
+    x.dialer.tick();
+    assert.equal(x.calls.get("call2").hung, true, "cut after the limit and its grace time");
     bridge.recordOutcome("call2", { outcome: "call_back_later", bestTime: "kal 11 baje", notes: "busy in a meeting" });
     x.calls.set("call2", { state: "ended", createdAt: "", answeredAt: "2026-12-14T05:30:30Z", endedAt: "2026-12-14T05:35:30Z" });
     x.dialer.onCallUpdate("call2");

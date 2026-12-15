@@ -36,7 +36,7 @@ export const DEFAULT_CAMPAIGN_SETTINGS: CampaignSettings = {
   retryMinutes: 120,
   callbackMinutes: 180,
   gapSeconds: 20,
-  maxCallSeconds: 300,
+  maxCallSeconds: 480,
 };
 
 export interface Campaign {

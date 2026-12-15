@@ -16,6 +16,8 @@ export interface DialerDeps {
   /** Creates the call, asks the AI to handle it, and tells the phone to dial. Returns the call id. */
   placeCall(deviceId: string, to: string, metadata: Record<string, unknown>): string;
   hangup(deviceId: string, callId: string): void;
+  /** Asks the AI to wrap the call up politely (time is almost over). */
+  wrapUp?(callId: string): void;
   getCall(callId: string): CallView | undefined;
   now?(): Date;
   log?(message: string): void;
@@ -26,6 +28,9 @@ const TERMINAL = new Set(["ended", "rejected", "failed"]);
 const RING_LIMIT_MS = 75_000;
 /** Nothing should stay "calling" longer than this, whatever the phone reported. */
 const STUCK_MS = 25 * 60_000;
+/** The AI is asked to wrap up this long before the time limit; the line is cut this long after it. */
+const WRAP_UP_BEFORE_MS = 45_000;
+const HARD_CUT_AFTER_MS = 30_000;
 /** A call answered and hung up faster than this was most likely not a real conversation. */
 const TOO_SHORT_S = 8;
 
@@ -49,6 +54,7 @@ export class OutreachDialer {
   private readonly deviceOfCall = new Map<string, string>();
   private readonly lastEnd = new Map<string, number>();
   private readonly cut = new Set<string>();
+  private readonly wrapped = new Set<string>();
 
   constructor(private readonly deps: DialerDeps) {}
 
@@ -152,7 +158,18 @@ export class OutreachDialer {
       const settings = this.deps.store.getCampaign(lead.campaignId)?.settings;
       const age = now.getTime() - Date.parse(call.answeredAt ?? call.createdAt);
       const answered = Boolean(call.answeredAt);
-      const tooLong = answered ? age > (settings?.maxCallSeconds ?? 300) * 1000 : age > RING_LIMIT_MS;
+      const limitMs = (settings?.maxCallSeconds ?? 480) * 1000;
+      // Never cut someone off mid-sentence: first the AI is asked to finish politely.
+      if (answered && age > limitMs - WRAP_UP_BEFORE_MS && !this.wrapped.has(lead.callId!)) {
+        this.wrapped.add(lead.callId!);
+        this.log(`call ${lead.callId}: time almost up, asking the AI to wrap up`);
+        try {
+          this.deps.wrapUp?.(lead.callId!);
+        } catch (error) {
+          this.log(`wrap-up failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const tooLong = answered ? age > limitMs + (this.deps.wrapUp ? HARD_CUT_AFTER_MS : 0) : age > RING_LIMIT_MS;
       if (tooLong && deviceId && !this.cut.has(lead.callId!)) {
         this.cut.add(lead.callId!);
         this.log(`ending call ${lead.callId} (${answered ? "time limit" : "no answer"})`);
@@ -184,6 +201,7 @@ export class OutreachDialer {
     if (current.callId) {
       this.deviceOfCall.delete(current.callId);
       this.cut.delete(current.callId);
+      this.wrapped.delete(current.callId);
     }
     if (deviceId) this.lastEnd.set(deviceId, now.getTime());
 
