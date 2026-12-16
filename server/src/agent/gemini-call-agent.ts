@@ -1,7 +1,6 @@
 import {
   GoogleGenAI,
   Modality,
-  StartSensitivity,
   Type,
   type FunctionDeclaration,
   type LiveServerMessage,
@@ -99,6 +98,10 @@ export class GeminiCallAgent {
   private resumeHandle?: string;
   private resumes = 0;
   private reconnecting = false;
+  /** The model refused resumption/compression: connect without them. */
+  private plainConfig = false;
+  /** The current Live connection finished its setup (the model accepted the config). */
+  private setupDone = false;
   private phoneLive = false;
   private greeted = false;
   private closed = false;
@@ -163,7 +166,11 @@ export class GeminiCallAgent {
   /** Tells the model something mid-call (for example: time is almost up, wrap up politely). */
   cue(text: string): void {
     if (this.closed || this.hangupRequested || !this.session) return;
-    this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
+    try {
+      this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
+    } catch (error) {
+      console.warn(`agent ${this.options.callId}: cue not sent: ${error instanceof Error ? error.message : error}`);
+    }
   }
 
   /** A Live connection that hangs must not leave the caller in silence: fail over after 10 s. */
@@ -176,6 +183,7 @@ export class GeminiCallAgent {
 
   private connectGemini(): Promise<Session> {
     const gen = ++this.sessionGen;
+    this.setupDone = false;
     const ai = new GoogleGenAI({ apiKey: this.options.geminiApiKey });
     return ai.live.connect({
       model: this.options.model,
@@ -186,19 +194,16 @@ export class GeminiCallAgent {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         tools: [{ functionDeclarations: this.tools() }],
-        // Phone lines carry noise (traffic, a TV, a shop). Low start sensitivity keeps that
-        // noise from cutting the AI off mid-sentence; a short pause still ends the caller's turn.
-        realtimeInputConfig: {
-          automaticActivityDetection: {
-            startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-            prefixPaddingMs: 200,
-            silenceDurationMs: 700,
-          },
-        },
-        // Long calls must not hit the Live session's context limit.
-        contextWindowCompression: { slidingWindow: {} },
-        // A dropped Live connection continues the same conversation instead of starting over.
-        sessionResumption: this.resumeHandle ? { handle: this.resumeHandle } : {},
+        // Turn detection stays at Gemini's default: a phone line is quieter than a microphone,
+        // and a less sensitive setting made the AI miss what the caller said.
+        ...(this.plainConfig
+          ? {}
+          : {
+              // Long calls must not hit the Live session's context limit.
+              contextWindowCompression: { slidingWindow: {} },
+              // A dropped Live connection continues the same conversation instead of starting over.
+              sessionResumption: this.resumeHandle ? { handle: this.resumeHandle } : {},
+            }),
       },
       callbacks: {
         onmessage: (message) => {
@@ -212,6 +217,14 @@ export class GeminiCallAgent {
           const { code, reason } = (event ?? {}) as { code?: number; reason?: string };
           // The AI said goodbye and ended the call: nothing to do.
           if (this.hangupRequested) return this.stop();
+          // Closed before the setup finished: this model may not take the extra options. Try once without.
+          if (!this.setupDone && !this.plainConfig && !this.greeted) {
+            console.warn(`agent ${this.options.callId}: Live closed during setup (${code ?? "?"} ${reason ?? ""}); retrying with a plain config`);
+            this.plainConfig = true;
+            this.resumeHandle = undefined;
+            this.retryPlain();
+            return;
+          }
           // Closed by Gemini during the call (time limit, quota, overload, bad key). Even a
           // "normal" close here would leave the caller in silence, so continue or hand on.
           this.onSessionLost(new Error(`Gemini Live closed (${code ?? "?"}) ${reason ?? ""}`.trim()));
@@ -285,7 +298,13 @@ export class GeminiCallAgent {
           .map((l) => `${l.role === "caller" ? "Caller" : "You"}: ${l.text}`)
           .join("\n")}\nContinue from here without greeting again; if the caller was waiting, say sorry for the pause in a few words.${this.callerHint()}]`
       : openingCue(this.options, this.callerHint());
-    this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
+    try {
+      this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
+    } catch (error) {
+      // The connection is being replaced; the new one greets.
+      this.greeted = false;
+      console.warn(`agent ${this.options.callId}: greeting not sent: ${error instanceof Error ? error.message : error}`);
+    }
   }
 
   /**
@@ -321,12 +340,40 @@ export class GeminiCallAgent {
 
   private sendCallerAudio(pcm: Buffer): void {
     if (this.reconnecting) return;
-    this.session?.sendRealtimeInput({
-      audio: { data: pcm.toString("base64"), mimeType: `audio/pcm;rate=${PHONE_RATE}` },
-    });
+    try {
+      this.session?.sendRealtimeInput({
+        audio: { data: pcm.toString("base64"), mimeType: `audio/pcm;rate=${PHONE_RATE}` },
+      });
+    } catch {
+      /* the connection is closing; the close handler continues or hands the call on */
+    }
+  }
+
+  /** Opens a new Live connection with the plain config; the media link keeps waiting meanwhile. */
+  private retryPlain(): void {
+    this.reconnecting = true;
+    const old = this.session;
+    this.session = undefined;
+    try { old?.close(); } catch { /* already closed */ }
+    this.openSession()
+      .then((session) => {
+        this.reconnecting = false;
+        if (this.closed) {
+          try { session.close(); } catch { /* closed */ }
+          return;
+        }
+        this.session = session;
+        // The phone may already be live and waiting for the greeting.
+        if (this.phoneLive && !this.greeted) this.greet();
+      })
+      .catch((error: unknown) => {
+        this.reconnecting = false;
+        this.fail(error);
+      });
   }
 
   private onGemini(message: LiveServerMessage): void {
+    if (message.setupComplete) this.setupDone = true;
     const update = message.sessionResumptionUpdate;
     if (update?.resumable && update.newHandle) this.resumeHandle = update.newHandle;
     // Gemini closes long connections and warns first: move to a new connection now.
@@ -350,9 +397,13 @@ export class GeminiCallAgent {
     for (const call of message.toolCall?.functionCalls ?? []) {
       void this.runTool(call.name ?? "", (call.args ?? {}) as Record<string, unknown>).then((result) => {
         if (this.closed) return;
-        this.session?.sendToolResponse({
-          functionResponses: [{ id: call.id, name: call.name, response: { result } }],
-        });
+        try {
+          this.session?.sendToolResponse({
+            functionResponses: [{ id: call.id, name: call.name, response: { result } }],
+          });
+        } catch (error) {
+          console.warn(`agent ${this.options.callId}: tool result not sent: ${error instanceof Error ? error.message : error}`);
+        }
       });
     }
   }

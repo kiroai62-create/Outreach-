@@ -1948,6 +1948,7 @@ function deviceHtml(d) {
       ${stat("Last report", h.reportedAt ? timeAgo(h.reportedAt) : "—")}
     </div>
     ${h.audio === "stopped" ? `<p class="hint" style="margin-top:12px">${h.audioError ? `Call audio stopped: <b>${esc(h.audioError)}</b>. ` : ""}Open the VaaniFlow app on the phone and tap Start.</p>${h.audioLog ? `<details style="margin-top:6px"><summary class="small muted">What the phone tried</summary><pre class="code-block" style="white-space:pre-wrap;font-size:12px">${esc(h.audioLog)}</pre></details>` : ""}` : ""}
+    ${h.callLog ? `<details style="margin-top:12px"><summary class="small" style="cursor:pointer;font-weight:600">Last AI calls on this phone (how they were picked up, whether the phone stayed silent)</summary><pre class="code-block" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(h.callLog)}</pre></details>` : ""}
     ${stale && d.health ? `<p class="hint" style="margin-top:12px">Shown values are from the last report before it went offline.</p>` : ""}
   </div>`;
 }

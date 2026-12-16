@@ -135,7 +135,23 @@ Galat ya duplicate numbers skip ho jaate hain aur **Check file** mein dikhte hai
 - Jo "interested" bole aur link call mein nahi gaya, use call ke baad WhatsApp par link apne aap bhej diya jaata hai.
 - AI ko bola gaya hai ki wo apne ko AI assistant bataye (agar koi puchhe), final price ya discount na de, kuch jhooth na bole.
 
-## 9. Dhyan dein
+## 9. Call mein dikkat ho to (Poco/Xiaomi)
+
+Dashboard → **Phones** → phone ke card mein **"Last AI calls on this phone"** kholo. Har call ka hisaab
+wahan likha aata hai:
+
+- `picked up by: ...`: AI ne call kaise uthayi. `could not pick up on this phone` dikhe to app ko
+  phone permission nahi mili: app mein **Start** dobara dabao (permissions phir se milti hain).
+- `call in background audio processing (phone silent)`: sabse achha, pad se koi awaaz nahi aayegi.
+- `handset silenced by redirect` / `by mute`: phone ne normal tareeka mana kiya, app ne doosre tareeke se
+  speaker band kiya.
+- `caller not heard after silencing ... undoing it`: us tareeke se AI caller ko sun nahi pa raha tha,
+  isliye app ne use hata diya taaki baat chalti rahe. Aisa ho to pad ka speaker bajega.
+  Tab pad mein **earphone ya USB-C earphone adapter laga do**: call ki awaaz earphone mein chali
+  jaayegi aur pad se kuch nahi sunai dega.
+- Ye log mujhe (ya developer ko) bhejoge to turant pata chalega ki pad par kya ho raha hai.
+
+## 10. Dhyan dein
 
 - **Kanoon:** India mein promotional calls ke liye TRAI ke telemarketing rules hain (registered
   telemarketer, DND/NCPR check). Normal mobile SIM se bahut zyada promotional calls karne par SIM block ho

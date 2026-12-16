@@ -61,7 +61,8 @@ class GatewayInCallService : InCallService() {
         }
         val callback = object : Call.Callback() {
             override fun onStateChanged(call: Call, state: Int) {
-                if (CallRegistry.androidState(call) == Call.STATE_ACTIVE) CallRegistry.markActive(entry.callId)
+                val now = CallRegistry.androidState(call)
+                if (now == Call.STATE_ACTIVE || now == Call.STATE_AUDIO_PROCESSING) CallRegistry.markActive(entry.callId)
                 GatewayRuntime.emitCallState(entry.callId, call)
                 syncCallAudio(entry.callId, call)
                 refresh()
@@ -87,6 +88,8 @@ class GatewayInCallService : InCallService() {
             CallAudioBridge.onCallEnded(callId)
             // The phone's dialer shows the missed-call notification; the server decides on a callback.
             GatewayRuntime.emitCallRemoved(callId, call)
+            // The call's log (pick-up, silencing) goes to the dashboard a moment later.
+            main.postDelayed({ GatewayRuntime.reportHealthSoon() }, 2_500)
         }
         CallRegistry.remove(call)
         super.onCallRemoved(call)
@@ -154,8 +157,9 @@ class GatewayInCallService : InCallService() {
                 val routed = runCatching { enterBackgroundAudioProcessing(call) }
                     .onFailure { Log.w(TAG, "background audio processing refused for $callId", it) }
                     .isSuccess
+                CallDiagnostics.note(callId, if (routed) "call active; asked for background audio processing" else "call active; background audio processing refused")
                 if (!routed) {
-                    // The phone plays an ordinary call: the helper mutes the handset while the AI talks.
+                    // The phone plays an ordinary call: the helper keeps the handset silent while the AI talks.
                     CallAudioBridge.onCallActive(callId, foreground = true)
                     return
                 }
@@ -166,15 +170,22 @@ class GatewayInCallService : InCallService() {
                 main.postDelayed({
                     val latest = CallRegistry.get(callId) ?: return@postDelayed
                     if (CallRegistry.isAiOwned(callId) && CallRegistry.androidState(latest) == Call.STATE_ACTIVE) {
-                        Log.w(TAG, "$callId stayed active; asking again and streaming it with the handset muted")
+                        Log.w(TAG, "$callId stayed active; asking again and streaming it with the handset silenced")
+                        CallDiagnostics.note(callId, "phone ignored background audio processing; silencing the handset instead")
                         runCatching { enterBackgroundAudioProcessing(latest) }
                         CallAudioBridge.onCallActive(callId, foreground = true)
                     }
                 }, 1_500)
             }
-            Call.STATE_AUDIO_PROCESSING -> CallAudioBridge.onCallActive(callId, foreground = false)
+            Call.STATE_AUDIO_PROCESSING -> {
+                CallDiagnostics.note(callId, "call in background audio processing (phone silent)")
+                CallAudioBridge.onCallActive(callId, foreground = false)
+            }
         }
     }
+
+    /** Used by [AiAnswer] to pick a ringing call up straight into background audio processing. */
+    fun enterBackgroundAudioProcessingFor(call: Call) = enterBackgroundAudioProcessing(call)
 
     /**
      * `Call.enterBackgroundAudioProcessing()` is @SystemApi. Telecom (Android 12 to 16) accepts it

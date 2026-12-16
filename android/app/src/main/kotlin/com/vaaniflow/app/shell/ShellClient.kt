@@ -40,6 +40,9 @@ class ShellClient(context: Context) {
                 .put("foreground", foreground),
         )
 
+    /** Presses the headset "call" key: answers a ringing call on phones where nothing else does. */
+    fun pressCallKey(): JSONObject? = request(JSONObject().put("op", "callkey"))
+
     fun stop(callId: String): JSONObject? = request(JSONObject().put("op", "stop").put("callId", callId))
 
     fun exit(): JSONObject? = request(JSONObject().put("op", "exit"))

@@ -306,6 +306,8 @@ export const deviceHealthSchema = z.object({
   /** Why call audio is down, and the last start attempt's steps. */
   audioError: z.string().max(300).optional(),
   audioLog: z.string().max(2000).optional(),
+  /** What happened on the last AI calls (pick-up, silencing, caller heard), from the phone. */
+  callLog: z.string().max(4000).optional(),
   appVersion: z.string().max(32).optional(),
   android: z.string().max(16).optional(),
   model: z.string().max(64).optional(),

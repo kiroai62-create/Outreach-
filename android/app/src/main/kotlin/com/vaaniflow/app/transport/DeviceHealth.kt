@@ -39,6 +39,14 @@ object DeviceHealth {
         com.vaaniflow.app.shell.ShellLauncher.lastReason()?.let { json.put("audioError", it.take(200)) }
         com.vaaniflow.app.shell.ShellLauncher.lastLog.takeIf { it.isNotEmpty() }
             ?.let { json.put("audioLog", it.takeLast(12).joinToString("\n").take(1500)) }
+        // What happened on the last AI calls (app and audio helper), for the dashboard's Phones page.
+        runCatching {
+            val helper = com.vaaniflow.app.shell.ShellClient(context).ping()?.optJSONArray("events")
+            val lines = com.vaaniflow.app.telecom.CallDiagnostics.recent().toMutableList()
+            if (helper != null) for (i in 0 until helper.length()) lines += helper.optString(i)
+            val text = lines.filter { it.isNotBlank() }.sortedBy { it.take(8) }.takeLast(30).joinToString("\n")
+            if (text.isNotBlank()) json.put("callLog", text.takeLast(3500))
+        }
         json.put("appVersion", BuildConfig.VERSION_NAME)
         json.put("android", Build.VERSION.RELEASE)
         json.put("model", "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".take(64))

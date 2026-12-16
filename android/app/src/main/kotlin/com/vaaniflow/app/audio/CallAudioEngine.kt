@@ -31,7 +31,8 @@ import java.util.concurrent.TimeUnit
  * A call can run in two ways:
  *  - background audio processing (the normal case): Telecom plays nothing on the phone;
  *  - foreground: the phone refused background processing and kept an ordinary call. The phone
- *    would then play the caller on its earpiece or loudspeaker, so [HandsetMuter] mutes it.
+ *    would then play the caller on its earpiece or loudspeaker, so [HandsetSilencer] silences it,
+ *    and undoes that if the caller can no longer be heard by the AI.
  *
  * Audio must not stop in the middle of a call, so the capture and the playback heal themselves:
  * a read or write error, a capture that stops delivering, a playback that stops moving, or the
@@ -51,7 +52,7 @@ class CallAudioEngine(private val context: Context?) {
         .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .build()
-    private val muter = HandsetMuter(context)
+    private val silencer = HandsetSilencer(context)
 
     @Volatile
     private var session: Session? = null
@@ -94,17 +95,23 @@ class CallAudioEngine(private val context: Context?) {
         @Volatile private var lastCaptureAt = SystemClock.elapsedRealtime()
         @Volatile private var framesWritten = 0L
 
-        /** Muting is applied a moment after the call starts, once the caller has been heard. */
-        @Volatile private var muteDueAt = 0L
-        @Volatile private var mutedAt = 0L
-        @Volatile private var heardUnmuted = false
+        /** Silencing starts a moment after the call starts, so the caller's first words are heard. */
+        @Volatile private var silenceDueAt = 0L
+        @Volatile private var silencedAt = 0L
+        /** The caller was heard before silencing: capture itself works on this call. */
+        @Volatile private var heardBefore = false
         @Volatile private var lastSoundAt = 0L
+        /** Time with no sound from the caller while the AI was not speaking, since silencing. */
+        private var quietIdleMs = 0L
+        private var heardWhileSilenced = 0L
+        private val failedWays = mutableSetOf<HandsetSilencer.Way>()
         private val threads = mutableListOf<Thread>()
 
         fun start() {
             record.startRecording()
             track.play()
             Log.i(TAG, "audio started for ${target.callId} (foreground=$foreground); playback routed to type=${track.routedDevice?.type}")
+            HelperLog.note("call ${target.callId.takeLast(6)}: audio started (${if (foreground) "ordinary call" else "background processing"})")
             threads += thread("capture", ::captureLoop)
             threads += thread("playback", ::playbackLoop)
             threads += thread("watchdog", ::watchdogLoop)
@@ -117,6 +124,7 @@ class CallAudioEngine(private val context: Context?) {
             if (value == foreground) return
             foreground = value
             Log.i(TAG, "${target.callId}: call is now ${if (value) "an ordinary call" else "in background processing"}; rebuilding audio")
+            HelperLog.note("call is now ${if (value) "an ordinary call" else "in background processing"}")
             applyMode()
             requestRecordRebuild()
             requestTrackRebuild()
@@ -124,16 +132,38 @@ class CallAudioEngine(private val context: Context?) {
 
         private fun applyMode() {
             if (foreground) {
-                if (!muter.active) muteDueAt = SystemClock.elapsedRealtime() + MUTE_DELAY_MS
+                if (silencer.engaged == null) silenceDueAt = SystemClock.elapsedRealtime() + SILENCE_DELAY_MS
             } else {
-                muteDueAt = 0
-                muter.restore()
+                silenceDueAt = 0
+                unsilence()
+            }
+        }
+
+        private fun silence() {
+            val way = silencer.engage(failedWays) ?: return
+            silencedAt = SystemClock.elapsedRealtime()
+            quietIdleMs = 0
+            heardWhileSilenced = 0
+            // The mode decides where the call's audio goes: build capture and playback again.
+            if (way == HandsetSilencer.Way.REDIRECT) {
+                requestRecordRebuild()
+                requestTrackRebuild()
+            }
+        }
+
+        private fun unsilence() {
+            val way = silencer.engaged ?: return
+            silencer.release()
+            silencedAt = 0
+            if (way == HandsetSilencer.Way.REDIRECT) {
+                requestRecordRebuild()
+                requestTrackRebuild()
             }
         }
 
         fun close() {
             running = false
-            muter.restore()
+            silencer.release()
             socket?.close(1000, "call_ended")
             threads.forEach(Thread::interrupt)
             synchronized(recordLock) { runCatching { record.stop() } }
@@ -142,6 +172,7 @@ class CallAudioEngine(private val context: Context?) {
             synchronized(recordLock) { runCatching { record.release() } }
             synchronized(trackLock) { runCatching { track.release() } }
             Log.i(TAG, "audio stopped for ${target.callId}")
+            HelperLog.note("call ${target.callId.takeLast(6)}: audio stopped (caller heard: ${lastSoundAt != 0L})")
         }
 
         private fun connect() {
@@ -193,7 +224,7 @@ class CallAudioEngine(private val context: Context?) {
                 lastCaptureAt = now
                 if (hasSound(frame)) {
                     lastSoundAt = now
-                    if (!muter.active) heardUnmuted = true
+                    if (silencer.engaged == null) heardBefore = true
                 }
                 socket?.send(frame.toByteString(0, read))
             }
@@ -208,7 +239,11 @@ class CallAudioEngine(private val context: Context?) {
                 record = fresh
                 lastCaptureAt = SystemClock.elapsedRealtime()
                 Log.i(TAG, "${target.callId}: capture restarted")
-            }.onFailure { Log.w(TAG, "${target.callId}: capture restart failed", it) }.isSuccess
+                HelperLog.note("capture restarted")
+            }.onFailure {
+                Log.w(TAG, "${target.callId}: capture restart failed", it)
+                HelperLog.note("capture restart failed: ${it.message ?: it}")
+            }.isSuccess
         }
 
         private fun requestRecordRebuild() {
@@ -312,7 +347,11 @@ class CallAudioEngine(private val context: Context?) {
                 track = fresh
                 framesWritten = 0
                 Log.i(TAG, "${target.callId}: playback restarted; routed to type=${fresh.routedDevice?.type}")
-            }.onFailure { Log.w(TAG, "${target.callId}: playback restart failed", it) }.isSuccess
+                HelperLog.note("playback restarted (route ${fresh.routedDevice?.type})")
+            }.onFailure {
+                Log.w(TAG, "${target.callId}: playback restart failed", it)
+                HelperLog.note("playback restart failed: ${it.message ?: it}")
+            }.isSuccess
         }
 
         private fun requestTrackRebuild() {
@@ -353,19 +392,43 @@ class CallAudioEngine(private val context: Context?) {
                 } else headStuckSince = 0L
                 lastHead = head
 
-                if (foreground) {
-                    if (muteDueAt != 0L && now >= muteDueAt && !muter.active) {
-                        muteDueAt = 0L
-                        if (muter.mute()) mutedAt = now
-                    } else if (muter.active) {
-                        muter.keep()
-                        // The caller turned into digital silence right when we muted: this phone
-                        // takes capture after the volume. The AI must hear, so undo the muting.
-                        val quietFor = now - maxOf(lastSoundAt, mutedAt)
-                        val limit = if (heardUnmuted) SILENT_AFTER_MUTE_MS else SILENT_AFTER_MUTE_UNHEARD_MS
-                        if (mutedAt != 0L && quietFor > limit) muter.giveUp()
-                    }
+                if (foreground) checkSilencing(now)
+            }
+        }
+
+        /**
+         * Silences the phone when it is due, keeps it silenced, and checks that the AI still hears
+         * the caller. "Not heard" means no sound at all from the caller (a muted path gives exact
+         * digital silence) for a while, counted only while the AI itself is not speaking.
+         */
+        private fun checkSilencing(now: Long) {
+            if (silenceDueAt != 0L && now >= silenceDueAt && silencer.engaged == null) {
+                silenceDueAt = 0L
+                silence()
+                return
+            }
+            if (silencer.engaged == null || silencedAt == 0L || now - silencedAt < SILENCE_SETTLE_MS) return
+            silencer.keep()
+            val heardNow = now - lastSoundAt < WATCHDOG_MS * 2
+            if (heardNow) {
+                quietIdleMs = 0
+                heardWhileSilenced += WATCHDOG_MS
+                if (heardWhileSilenced == HEARD_OK_MS) silencer.worked()
+                return
+            }
+            val agentSpeaking = playbackQueue.isNotEmpty() || queuedFrames() > UNDERRUN_FRAMES
+            if (!agentSpeaking) quietIdleMs += WATCHDOG_MS
+            val limit = if (heardBefore) NOT_HEARD_MS else NOT_HEARD_UNPROVEN_MS
+            if (heardWhileSilenced < HEARD_OK_MS && quietIdleMs > limit) {
+                val way = silencer.failed() ?: return
+                failedWays += way
+                silencedAt = 0
+                if (way == HandsetSilencer.Way.REDIRECT) {
+                    requestRecordRebuild()
+                    requestTrackRebuild()
                 }
+                // Try the next way, if this phone has one left.
+                silenceDueAt = now + WATCHDOG_MS
             }
         }
 
@@ -480,10 +543,15 @@ class CallAudioEngine(private val context: Context?) {
         const val WATCHDOG_MS = 500L
         const val CAPTURE_STALL_MS = 2_500L
         const val PLAYBACK_STALL_MS = 2_000L
-        /** Mute a moment after the call starts, so the caller's first words show capture works. */
-        const val MUTE_DELAY_MS = 1_500L
-        const val SILENT_AFTER_MUTE_MS = 6_000L
-        const val SILENT_AFTER_MUTE_UNHEARD_MS = 12_000L
+        /** Silence the phone a moment after the call starts, so the first words show capture works. */
+        const val SILENCE_DELAY_MS = 1_000L
+        /** Capture and playback are rebuilt after silencing; give them this long first. */
+        const val SILENCE_SETTLE_MS = 1_500L
+        /** The caller not heard for this long (AI not speaking) means silencing broke capture. */
+        const val NOT_HEARD_MS = 5_000L
+        const val NOT_HEARD_UNPROVEN_MS = 8_000L
+        /** Heard for this long while silenced: the way works on this phone. */
+        const val HEARD_OK_MS = 3_000L
 
         fun pcmFormat(channelMask: Int): AudioFormat = AudioFormat.Builder()
             .setSampleRate(MediaStream.SAMPLE_RATE)

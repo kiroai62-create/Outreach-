@@ -30,7 +30,7 @@ object ShellServerMain {
             .onFailure { Log.e(TAG, "shell context unavailable", it) }
             .getOrNull()
         // A helper killed mid-call may have left the call volume muted.
-        runCatching { com.vaaniflow.app.audio.HandsetMuter.restoreLeftover(context) }
+        runCatching { com.vaaniflow.app.audio.HandsetSilencer.restoreLeftover(context) }
         val engine = CallAudioEngine(context)
         val server = try {
             ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"))
@@ -65,6 +65,12 @@ object ShellServerMain {
         val ok = JSONObject().put("ok", true)
         when (request.getString("op")) {
             "ping" -> ok.put("uid", Process.myUid()).put("version", version).put("callId", engine.activeCallId())
+                .put("events", org.json.JSONArray(com.vaaniflow.app.audio.HelperLog.recent()))
+            "callkey" -> {
+                val code = Runtime.getRuntime().exec(arrayOf("input", "keyevent", "KEYCODE_CALL")).waitFor()
+                com.vaaniflow.app.audio.HelperLog.note("pressed the call key (exit $code)")
+                if (code != 0) return JSONObject().put("ok", false).put("error", "input exited $code")
+            }
             "start" -> engine.start(
                 CallAudioEngine.Target(
                     callId = request.getString("callId"),

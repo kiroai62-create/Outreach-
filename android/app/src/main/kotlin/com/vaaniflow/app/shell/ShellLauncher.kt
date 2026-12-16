@@ -446,6 +446,7 @@ object ShellLauncher {
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
             Manifest.permission.POST_NOTIFICATIONS,
             "android.permission.WRITE_CALL_LOG",
             "android.permission.READ_PHONE_NUMBERS",

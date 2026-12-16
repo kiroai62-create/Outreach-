@@ -39,6 +39,8 @@ export interface DeviceHealth {
   audio?: string;
   audioError?: string;
   audioLog?: string;
+  /** What happened on the last AI calls (pick-up, silencing, caller heard). */
+  callLog?: string;
   appVersion?: string;
   android?: string;
   model?: string;

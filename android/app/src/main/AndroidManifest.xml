@@ -4,6 +4,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
+    <!-- Picks up AI calls on phones where the in-call service may not answer (granted over adb). -->
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
 
     <!-- Contacts, call history and SIM choice. The phone's own dialer stays the phone app. -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />

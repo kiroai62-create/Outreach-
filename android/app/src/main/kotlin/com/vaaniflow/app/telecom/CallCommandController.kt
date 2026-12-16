@@ -39,7 +39,11 @@ class CallCommandController(context: Context) {
         // Only the person holding the phone may dial emergency numbers, never the API.
         CommandAction.DIAL -> dial(command.callId, requireNotNull(command.to), allowEmergency = command.commandId.startsWith("local_"))
         CommandAction.ANSWER -> withCall(command.callId) {
-            it.answer(VideoProfile.STATE_AUDIO_ONLY)
+            if (CallRegistry.androidState(it) == Call.STATE_RINGING) {
+                AiAnswer.answer(appContext, command.callId, it, GatewayInCallService.instance)
+            } else {
+                it.answer(VideoProfile.STATE_AUDIO_ONLY)
+            }
             Result(true)
         }
         CommandAction.REJECT -> withCall(command.callId) {
