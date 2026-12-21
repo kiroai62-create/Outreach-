@@ -109,6 +109,9 @@ export class GeminiCallAgent {
   private playbackEndsAt = 0;
   private readonly resampler = new Resampler(24000, PHONE_RATE);
   private outgoing = Buffer.alloc(0);
+  /** Audio frames buffered while waiting for MediaLink to become ready */
+  private audioBuffer: Buffer[] = [];
+  private maxBufferFrames = 500; // ~6 seconds at 16kHz
   /** Quiet-line handling: when the caller or the AI last made a sound, and the nudges so far. */
   private lastCallerAt = 0;
   private lastAgentAt = 0;
@@ -271,10 +274,20 @@ export class GeminiCallAgent {
       url: this.options.mediaUrl,
       apiKey: this.options.apiKey,
       onStart: (resumed) => {
-        console.log(`agent ${this.options.callId}: MediaLink onStart called, resumed=${resumed}, phoneLive was=${this.phoneLive}`);
+        console.log(`agent ${this.options.callId}: MediaLink onStart called, resumed=${resumed}, phoneLive was=${this.phoneLive}, buffered=${this.audioBuffer.length} frames`);
         this.phoneLive = true;
         this.status = "live";
         this.lastCallerAt = Date.now();
+        
+        // Flush buffered audio frames that arrived before connection was ready
+        if (this.audioBuffer.length > 0) {
+          console.log(`agent ${this.options.callId}: Flushing ${this.audioBuffer.length} buffered audio frames`);
+          for (const frame of this.audioBuffer) {
+            this.sendFrameToPhone(frame);
+          }
+          this.audioBuffer = [];
+        }
+        
         if (!resumed) this.greet();
         else if (this.greeted) this.cue("[The line dropped for a few seconds and is back now. If you were in the middle of something, say sorry for the break in a few words and continue. Do not greet again.]");
       },
@@ -473,33 +486,65 @@ export class GeminiCallAgent {
     const rate = Number(/rate=(\d+)/.exec(mimeType ?? "")?.[1] ?? 24000);
     const pcm = Buffer.from(base64, "base64");
     const resampled = rate === PHONE_RATE ? pcm : this.resampler.process(pcm);
-    console.log(`agent ${this.options.callId}: Gemini audio chunk: ${pcm.length} bytes (${base64.length} base64), rate=${rate}, resampled=${resampled.length} bytes`);
+    console.log(`agent ${this.options.callId}: Gemini audio chunk: ${pcm.length} bytes (${base64.length} base64), rate=${rate}, resampled=${resampled.length} bytes, phoneLive=${this.phoneLive}`);
     this.outgoing = Buffer.concat([this.outgoing, resampled]);
     let framesSent = 0;
+    let framesBuffered = 0;
     while (this.outgoing.length >= FRAME_BYTES) {
-      this.sendToPhone(this.outgoing.subarray(0, FRAME_BYTES));
+      const frame = this.outgoing.subarray(0, FRAME_BYTES);
+      const sent = this.sendToPhone(frame);
+      if (sent) {
+        framesSent++;
+      } else {
+        framesBuffered++;
+      }
       this.outgoing = this.outgoing.subarray(FRAME_BYTES);
-      framesSent++;
     }
-    if (framesSent > 0) {
-      console.log(`agent ${this.options.callId}: Sent ${framesSent} frames to phone, ${this.outgoing.length} bytes remaining in buffer`);
+    if (framesSent > 0 || framesBuffered > 0) {
+      console.log(`agent ${this.options.callId}: Processed frames - sent=${framesSent}, buffered=${framesBuffered}, total_buffered=${this.audioBuffer.length}, remaining=${this.outgoing.length} bytes`);
     }
   }
 
-  private sendToPhone(frame: Buffer): void {
+  private sendToPhone(frame: Buffer): boolean {
+    // Try to send via MediaLink
     const sent = this.media?.send(frame);
-    if (!sent) {
-      console.warn(`agent ${this.options.callId}: Frame NOT sent! phoneLive=${this.phoneLive}, mediaExists=${!!this.media}, mediaIsLive=${this.media?.isLive ?? false}`);
-      return;
+    if (sent) {
+      const now = Date.now();
+      this.lastAgentAt = now;
+      this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
+      return true;
     }
-    const now = Date.now();
-    this.lastAgentAt = now;
-    this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
+    
+    // MediaLink not ready - buffer the frame
+    if (!this.closed && this.status !== "error") {
+      if (this.audioBuffer.length < this.maxBufferFrames) {
+        this.audioBuffer.push(Buffer.from(frame)); // Clone the buffer
+        return false;
+      } else {
+        console.error(`agent ${this.options.callId}: Audio buffer full! Dropping frame. phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive}`);
+        return false;
+      }
+    }
+    
+    return false;
+  }
+  
+  /** Send a buffered frame directly (called when flushing buffer) */
+  private sendFrameToPhone(frame: Buffer): void {
+    const sent = this.media?.send(frame);
+    if (sent) {
+      const now = Date.now();
+      this.lastAgentAt = now;
+      this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
+    } else {
+      console.warn(`agent ${this.options.callId}: Failed to flush buffered frame!`);
+    }
   }
 
   /** Caller started talking over the agent: drop what the phone has queued. */
   private interrupt(): void {
     this.outgoing = Buffer.alloc(0);
+    this.audioBuffer = []; // Clear buffered audio too
     this.playbackEndsAt = Date.now();
     this.media?.sendControl({ type: "clear" });
   }
