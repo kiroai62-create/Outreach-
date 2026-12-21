@@ -343,7 +343,7 @@ export function createTestRoutes(agentManager: AgentManager, state: StateStore) 
     testCall: async (req: Request, res: Response) => {
       const { callId } = req.params;
       
-      if (!callId) {
+      if (!callId || typeof callId !== 'string') {
         return res.status(400).json({ error: "callId is required" });
       }
 
@@ -359,8 +359,9 @@ export function createTestRoutes(agentManager: AgentManager, state: StateStore) 
 
     // List recent calls
     listCalls: async (req: Request, res: Response) => {
-      const limit = parseInt(String(req.query.limit || "10"));
-      const result = await tester.listRecentCalls(limit);
+      const limitParam = req.query.limit;
+      const limit = typeof limitParam === 'string' ? parseInt(limitParam) : 10;
+      const result = await tester.listRecentCalls(isNaN(limit) ? 10 : limit);
       res.json(result);
     },
 
