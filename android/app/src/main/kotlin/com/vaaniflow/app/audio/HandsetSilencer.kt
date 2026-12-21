@@ -94,7 +94,7 @@ class HandsetSilencer(context: Context?) {
         return true
     }
 
-    /** The caller is heard while silenced: use this way from the start of the next calls. */
+    /** The caller is heard and the AI's voice plays while silenced: use this way from the start of the next calls. */
     @Synchronized
     fun worked() {
         val way = engaged ?: return
@@ -155,7 +155,8 @@ class HandsetSilencer(context: Context?) {
         /** AudioManager.MODE_CALL_REDIRECT (Android 13). */
         private const val MODE_CALL_REDIRECT = 5
         private val VOLUME_FILE = File("/data/local/tmp/vaaniflow_call_volume.json")
-        private val PREFERRED = File("/data/local/tmp/vaaniflow_silence_way")
+        /** "v2": older versions saved a way after checking only the caller's side; those are ignored. */
+        private val PREFERRED = File("/data/local/tmp/vaaniflow_silence_way_v2")
         /** Written by version 1.2.0 when muting silenced the caller on this phone. */
         private val LEGACY_NO_MUTE = File("/data/local/tmp/vaaniflow_no_mute")
 

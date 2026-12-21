@@ -1806,7 +1806,7 @@ function renderAgent(call, live) {
   const info = agentInfo || { status: "off", transcript: [] };
   const on = info.status !== "off";
   const text = {
-    off: live ? "Not on this call." : "Wasn't used on this call.",
+    off: live ? "Not on this call." : info.transcript.length ? `Handled this call (${info.transcript.filter((t) => t.role === "caller").length ? "caller heard" : "the caller was not heard"}).` : "Wasn't used on this call.",
     waiting: "Joining when the call connects…",
     connecting: "Joining…",
     live: "Talking with the caller.",

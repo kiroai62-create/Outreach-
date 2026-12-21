@@ -104,6 +104,14 @@ class CallAudioEngine(private val context: Context?) {
         /** Time with no sound from the caller while the AI was not speaking, since silencing. */
         private var quietIdleMs = 0L
         private var heardWhileSilenced = 0L
+        /** The AI's voice actually played (the track moved) while silenced, in ms. */
+        private var playedWhileSilenced = 0L
+        /** Last time agent audio arrived from the server, and last time the track really moved. */
+        @Volatile private var lastAgentChunkAt = 0L
+        @Volatile private var lastHeadMoveAt = 0L
+        /** Capture or playback could not be rebuilt after silencing: the way breaks this phone's audio. */
+        @Volatile private var rebuildFailedWhileSilenced = false
+        private var verified = false
         private val failedWays = mutableSetOf<HandsetSilencer.Way>()
         private val gain = AutoGain()
         private val threads = mutableListOf<Thread>()
@@ -112,7 +120,7 @@ class CallAudioEngine(private val context: Context?) {
             record.startRecording()
             track.play()
             Log.i(TAG, "audio started for ${target.callId} (foreground=$foreground); playback routed to type=${track.routedDevice?.type}")
-            HelperLog.note("call ${target.callId.takeLast(6)}: audio started (${if (foreground) "ordinary call" else "background processing"})")
+            HelperLog.note("call ${target.callId.takeLast(6)}: audio started (${if (foreground) "ordinary call" else "background processing"}, AI voice to device type ${track.routedDevice?.type})")
             threads += thread("capture", ::captureLoop)
             threads += thread("playback", ::playbackLoop)
             threads += thread("watchdog", ::watchdogLoop)
@@ -148,6 +156,9 @@ class CallAudioEngine(private val context: Context?) {
             silencedAt = SystemClock.elapsedRealtime()
             quietIdleMs = 0
             heardWhileSilenced = 0
+            playedWhileSilenced = 0
+            rebuildFailedWhileSilenced = false
+            verified = false
             // The mode decides where the call's audio goes: build capture and playback again.
             if (way == HandsetSilencer.Way.REDIRECT) {
                 requestRecordRebuild()
@@ -247,6 +258,7 @@ class CallAudioEngine(private val context: Context?) {
                 Log.i(TAG, "${target.callId}: capture restarted")
                 HelperLog.note("capture restarted")
             }.onFailure {
+                if (silencer.engaged != null) rebuildFailedWhileSilenced = true
                 Log.w(TAG, "${target.callId}: capture restart failed", it)
                 HelperLog.note("capture restart failed: ${it.message ?: it}")
             }.isSuccess
@@ -355,6 +367,7 @@ class CallAudioEngine(private val context: Context?) {
                 Log.i(TAG, "${target.callId}: playback restarted; routed to type=${fresh.routedDevice?.type}")
                 HelperLog.note("playback restarted (route ${fresh.routedDevice?.type})")
             }.onFailure {
+                if (silencer.engaged != null) rebuildFailedWhileSilenced = true
                 Log.w(TAG, "${target.callId}: playback restart failed", it)
                 HelperLog.note("playback restart failed: ${it.message ?: it}")
             }.isSuccess
@@ -387,6 +400,7 @@ class CallAudioEngine(private val context: Context?) {
                 }
 
                 val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(-1L)
+                if (head != lastHead && head >= 0) lastHeadMoveAt = now
                 val queued = framesWritten - head
                 if (head == lastHead && queued > UNDERRUN_FRAMES && !rebuildTrack && !clearRequested) {
                     if (headStuckSince == 0L) headStuckSince = now
@@ -419,18 +433,43 @@ class CallAudioEngine(private val context: Context?) {
                 giveUpWay(now)
                 return
             }
+            if (rebuildFailedWhileSilenced) {
+                HelperLog.note("audio could not be rebuilt while silenced; undoing it")
+                giveUpWay(now)
+                return
+            }
             if (now - silencedAt < SILENCE_SETTLE_MS) return
+
+            // 1. The AI's voice must keep playing. Audio arrives from the server but the track does
+            //    not move: the silencing cut the AI off from the call. (Checked from the track
+            //    itself; audio waiting in the queue does not count as "the AI is speaking".)
+            val agentSending = now - lastAgentChunkAt < 1_000
+            val agentPlaying = now - lastHeadMoveAt < 600
+            if (agentSending && !agentPlaying && now - maxOf(lastHeadMoveAt, silencedAt) > VOICE_STUCK_MS) {
+                HelperLog.note("AI voice stopped playing after silencing; undoing it")
+                giveUpWay(now)
+                return
+            }
+            if (agentPlaying) playedWhileSilenced += WATCHDOG_MS
+
+            // 2. The caller must still be heard by the AI.
             val heardNow = now - lastSoundAt < WATCHDOG_MS * 2
             if (heardNow) {
                 quietIdleMs = 0
                 heardWhileSilenced += WATCHDOG_MS
-                if (heardWhileSilenced == HEARD_OK_MS) silencer.worked()
+            } else if (!agentPlaying) {
+                quietIdleMs += WATCHDOG_MS
+            }
+            if (!verified && heardWhileSilenced >= HEARD_OK_MS && playedWhileSilenced >= PLAYED_OK_MS) {
+                verified = true
+                silencer.worked()
                 return
             }
-            val agentSpeaking = playbackQueue.isNotEmpty() || queuedFrames() > UNDERRUN_FRAMES
-            if (!agentSpeaking) quietIdleMs += WATCHDOG_MS
             val limit = if (heardBefore) NOT_HEARD_MS else NOT_HEARD_UNPROVEN_MS
-            if (heardWhileSilenced < HEARD_OK_MS && quietIdleMs > limit) giveUpWay(now)
+            if (quietIdleMs > limit && (!verified || quietIdleMs > limit * 3)) {
+                HelperLog.note("caller not heard for ${quietIdleMs / 1000} s after silencing")
+                giveUpWay(now)
+            }
         }
 
         /** Undo the current way (it broke something), and try the next one this phone has. */
@@ -438,10 +477,13 @@ class CallAudioEngine(private val context: Context?) {
             val way = silencer.failed() ?: return
             failedWays += way
             silencedAt = 0
-            if (way == HandsetSilencer.Way.REDIRECT) {
-                requestRecordRebuild()
-                requestTrackRebuild()
-            }
+            verified = false
+            rebuildFailedWhileSilenced = false
+            // Audio that piled up while the voice was cut off would play late: keep only the last 2 s.
+            while (playbackQueue.size > STALE_CHUNKS) playbackQueue.poll()
+            // The audio route changes back: rebuild both sides so the AI is heard again at once.
+            requestRecordRebuild()
+            requestTrackRebuild()
             silenceDueAt = now + WATCHDOG_MS
         }
 
@@ -450,6 +492,7 @@ class CallAudioEngine(private val context: Context?) {
         /** Gateway -> phone: agent audio queued for injection. */
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             if (!running) return
+            lastAgentChunkAt = SystemClock.elapsedRealtime()
             playbackQueue.offer(bytes.toByteArray())
             // A playback that cannot keep up must not grow without end: keep the newest audio.
             while (playbackQueue.size > MAX_QUEUED_CHUNKS) playbackQueue.poll()
@@ -563,8 +606,13 @@ class CallAudioEngine(private val context: Context?) {
         /** The caller not heard for this long (AI not speaking) means silencing broke capture. */
         const val NOT_HEARD_MS = 4_000L
         const val NOT_HEARD_UNPROVEN_MS = 8_000L
-        /** Heard for this long while silenced: the way works on this phone. */
+        /** Heard for this long, and the AI's voice played this long, while silenced: the way works. */
         const val HEARD_OK_MS = 3_000L
+        const val PLAYED_OK_MS = 1_500L
+        /** About 2 s of agent audio (20 ms chunks). */
+        const val STALE_CHUNKS = 100
+        /** The AI sends audio but the track does not move for this long: its voice is cut off. */
+        const val VOICE_STUCK_MS = 1_500L
 
         fun pcmFormat(channelMask: Int): AudioFormat = AudioFormat.Builder()
             .setSampleRate(MediaStream.SAMPLE_RATE)
