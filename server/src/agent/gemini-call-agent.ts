@@ -109,6 +109,8 @@ export class GeminiCallAgent {
   private playbackEndsAt = 0;
   private readonly resampler = new Resampler(24000, PHONE_RATE);
   private outgoing = Buffer.alloc(0);
+  /** Buffer for audio frames that arrive before the media link is live. */
+  private pendingFrames: Buffer[] = [];
   /** Quiet-line handling: when the caller or the AI last made a sound, and the nudges so far. */
   private lastCallerAt = 0;
   private lastAgentAt = 0;
@@ -273,6 +275,16 @@ export class GeminiCallAgent {
         this.phoneLive = true;
         this.status = "live";
         this.lastCallerAt = Date.now();
+        
+        // Flush any buffered audio frames that arrived before the media link was live
+        if (this.pendingFrames.length > 0) {
+          console.log(`agent ${this.options.callId}: flushing ${this.pendingFrames.length} buffered audio frames`);
+          for (const frame of this.pendingFrames) {
+            this.sendToPhone(frame);
+          }
+          this.pendingFrames = [];
+        }
+        
         if (!resumed) this.greet();
         else if (this.greeted) this.cue("[The line dropped for a few seconds and is back now. If you were in the middle of something, say sorry for the break in a few words and continue. Do not greet again.]");
       },
@@ -373,7 +385,10 @@ export class GeminiCallAgent {
   }
 
   private onGemini(message: LiveServerMessage): void {
-    if (message.setupComplete) this.setupDone = true;
+    if (message.setupComplete) {
+      this.setupDone = true;
+      console.log(`agent ${this.options.callId}: Gemini Live setup complete, phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive ?? false}`);
+    }
     const update = message.sessionResumptionUpdate;
     if (update?.resumable && update.newHandle) this.resumeHandle = update.newHandle;
     // Gemini closes long connections and warns first: move to a new connection now.
@@ -383,7 +398,10 @@ export class GeminiCallAgent {
       // After end_call the goodbye is already spoken; drop anything the model adds.
       if (!this.hangupRequested) {
         for (const part of content.modelTurn?.parts ?? []) {
-          if (part.inlineData?.data) this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
+          if (part.inlineData?.data) {
+            console.log(`agent ${this.options.callId}: Gemini sent audio chunk (${part.inlineData.data.length} bytes), phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive ?? false}`);
+            this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
+          }
         }
         if (content.outputTranscription?.text) this.appendTranscript("agent", content.outputTranscription.text);
       }
@@ -470,7 +488,19 @@ export class GeminiCallAgent {
   }
 
   private sendToPhone(frame: Buffer): void {
-    if (!this.media?.send(frame)) return;
+    // If the media link isn't live yet, buffer the frame
+    if (!this.media?.send(frame)) {
+      // Only buffer if we're not closed and not in an error state
+      if (!this.closed && this.status !== "error") {
+        this.pendingFrames.push(frame);
+        // Limit buffer to prevent memory issues (max ~10 seconds of audio)
+        const maxFrames = Math.floor((10 * PHONE_RATE) / (FRAME_BYTES / 2));
+        if (this.pendingFrames.length > maxFrames) {
+          this.pendingFrames.shift(); // Remove oldest frame
+        }
+      }
+      return;
+    }
     const now = Date.now();
     this.lastAgentAt = now;
     this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
@@ -479,6 +509,7 @@ export class GeminiCallAgent {
   /** Caller started talking over the agent: drop what the phone has queued. */
   private interrupt(): void {
     this.outgoing = Buffer.alloc(0);
+    this.pendingFrames = []; // Also clear any buffered frames
     this.playbackEndsAt = Date.now();
     this.media?.sendControl({ type: "clear" });
   }

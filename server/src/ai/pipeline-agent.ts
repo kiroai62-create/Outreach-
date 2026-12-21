@@ -50,6 +50,8 @@ export class PipelineCallAgent {
   private pendingText: string[] = [];
   private playbackEndsAt = 0;
   private failures = 0;
+  /** Buffer for audio that arrives before the media link is live. */
+  private pendingAudio: Buffer[] = [];
 
   /** The customer's chat models, plus their Gemini Live key used as a chat model. */
   private chatProviders(): ProviderConfig[] {
@@ -71,6 +73,18 @@ export class PipelineCallAgent {
         this.live = true;
         this.status = "live";
         this.lastCallerAt = Date.now();
+        
+        // Flush any buffered audio that arrived before the media link was live
+        if (this.pendingAudio.length > 0) {
+          console.log(`pipeline ${this.options.callId}: flushing ${this.pendingAudio.length} buffered audio chunks`);
+          for (const chunk of this.pendingAudio) {
+            for (let i = 0; i < chunk.length; i += FRAME_BYTES) {
+              this.media!.send(chunk.subarray(i, i + FRAME_BYTES));
+            }
+          }
+          this.pendingAudio = [];
+        }
+        
         if (!resumed) {
           void this.respond(this.options.history?.length ? "[The line was switched to you during the call. Continue from the conversation so far without greeting again; if the caller was waiting, say sorry for the pause in a few words.]" : openingCue(this.options, this.callerHint()), false);
         }
@@ -246,7 +260,19 @@ export class PipelineCallAgent {
   }
 
   private play(pcm: Buffer): void {
-    if (!this.media?.isLive) return;
+    if (!this.media?.isLive) {
+      // Buffer the audio if the media link isn't live yet
+      if (!this.closed && this.status !== "error") {
+        this.pendingAudio.push(pcm);
+        // Limit buffer to prevent memory issues (max ~30 seconds of audio)
+        const maxBytes = 30 * PHONE_RATE * 2; // 30 seconds * sample rate * 2 bytes per sample
+        const totalBytes = this.pendingAudio.reduce((sum, buf) => sum + buf.length, 0);
+        while (this.pendingAudio.length > 0 && totalBytes > maxBytes) {
+          this.pendingAudio.shift();
+        }
+      }
+      return;
+    }
     for (let i = 0; i < pcm.length; i += FRAME_BYTES) {
       this.media.send(pcm.subarray(i, i + FRAME_BYTES));
     }
@@ -255,6 +281,7 @@ export class PipelineCallAgent {
 
   private interrupt(): void {
     this.generation++;
+    this.pendingAudio = []; // Also clear any buffered audio
     this.playbackEndsAt = Date.now();
     this.media?.sendControl({ type: "clear" });
   }
