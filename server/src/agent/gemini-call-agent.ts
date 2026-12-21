@@ -292,7 +292,11 @@ export class GeminiCallAgent {
         else if (this.greeted) this.cue("[The line dropped for a few seconds and is back now. If you were in the middle of something, say sorry for the break in a few words and continue. Do not greet again.]");
       },
       onAudio: (pcm) => {
-        if (this.phoneLive) this.sendCallerAudio(pcm);
+        if (this.phoneLive) {
+          this.sendCallerAudio(pcm);
+        } else {
+          console.warn(`agent ${this.options.callId}: Caller audio received but phoneLive=false, dropping ${pcm.length} bytes`);
+        }
       },
       onPause: () => {
         console.log(`agent ${this.options.callId}: MediaLink onPause - phoneLive was=${this.phoneLive}`);
@@ -358,11 +362,13 @@ export class GeminiCallAgent {
 
   private sendCallerAudio(pcm: Buffer): void {
     if (this.reconnecting) return;
+    console.log(`agent ${this.options.callId}: Sending ${pcm.length} bytes of caller audio to Gemini, sessionExists=${!!this.session}`);
     try {
       this.session?.sendRealtimeInput({
         audio: { data: pcm.toString("base64"), mimeType: `audio/pcm;rate=${PHONE_RATE}` },
       });
-    } catch {
+    } catch (error) {
+      console.error(`agent ${this.options.callId}: Failed to send caller audio to Gemini: ${error instanceof Error ? error.message : error}`);
       /* the connection is closing; the close handler continues or hands the call on */
     }
   }
