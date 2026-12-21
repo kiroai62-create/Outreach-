@@ -30,7 +30,7 @@ object ShellServerMain {
             if (thread.name == "main") exitProcess(2)
         }
         try {
-            run(args)
+            if (args.firstOrNull() == "--check") check() else run(args)
         } catch (error: Throwable) {
             say("failed: ${error.stackTraceToString().take(1500)}")
             exitProcess(3)
@@ -79,6 +79,33 @@ object ShellServerMain {
             }
             Thread({ serve(socket, token, version, engine) }, "shell-control").start()
         }
+    }
+
+    /**
+     * Foreground self-test, run by the app when the helper won't stay up: loads the same code and
+     * builds the same objects, prints each result and exits. Its output reaches the app directly.
+     */
+    private fun check() {
+        val context = try {
+            ShellRuntime.install().also { say("check: shell context ok") }
+        } catch (error: Throwable) {
+            say("check: shell context failed: $error")
+            null
+        }
+        try {
+            CallAudioEngine(context)
+            say("check: audio engine ok")
+        } catch (error: Throwable) {
+            say("check: audio engine failed: ${error.stackTraceToString().take(600)}")
+        }
+        try {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).close()
+            say("check: local socket ok")
+        } catch (error: Throwable) {
+            say("check: local socket failed: $error")
+        }
+        say("helper-check done")
+        exitProcess(0)
     }
 
     private fun say(text: String) {

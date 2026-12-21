@@ -33,7 +33,7 @@ object ShellLauncher {
     private const val PROCESS_NAME = "vaaniflow_shell"
     private const val TCP_PORT = 5555
     private const val TMP_APK = "/data/local/tmp/vaaniflow_shell.apk"
-    private const val HELPER_START_MS = 45_000L
+    private const val HELPER_START_MS = 30_000L
     private const val HELPER_LOG = "/data/local/tmp/vaaniflow_shell.log"
     private const val LOOPBACK_TIMEOUT_MS = 4_000L
     /** mDNS finding Wireless debugging is slow on some phones: a few tries before giving up. */
@@ -213,16 +213,23 @@ object ShellLauncher {
             // shell run code from the app's folder, so then from a copy in /data/local/tmp,
             // which the shell owns (Shizuku starts the same way).
             val apk = context.applicationInfo.sourceDir
-            for ((n, path) in listOf(apk, TMP_APK).withIndex()) {
-                if (path == TMP_APK) {
+            // Three ways to start it: from the app folder, from a copy the shell owns, and the
+            // copy again detached another way (some phones end setsid'd children with adb).
+            val ways = listOf(apk to false, TMP_APK to false, TMP_APK to true)
+            var copied = false
+            for ((n, way) in ways.withIndex()) {
+                val (path, plainNohup) = way
+                if (path == TMP_APK && !copied) {
                     val copy = shell(adb, "cp '$apk' $TMP_APK && chmod 644 $TMP_APK && echo copied")
-                    step(if (copy.contains("copied")) "copied the app to $TMP_APK" else "could not copy the app: ${copy.trim().take(150)}")
+                    copied = copy.contains("copied")
+                    step(if (copied) "copied the app to $TMP_APK" else "could not copy the app: ${copy.trim().take(150)}")
+                    if (!copied) continue
                 }
-                val out = shell(adb, launchCommand(path, client))
+                val out = shell(adb, launchCommand(path, client, plainNohup))
                 if (out.isNotBlank()) step("launch output: ${out.trim().take(200)}")
                 when (waitForHelper(client, adb)) {
                     true -> {
-                        step("audio helper running" + if (n > 0) " (from $TMP_APK)" else "")
+                        step("audio helper running (way ${n + 1})")
                         return Result.Running
                     }
                     false -> {
@@ -230,10 +237,15 @@ object ShellLauncher {
                         runCatching { adb.disconnect() }
                         return Result.Failed("audio helper stopped right after starting (adbd restarted)")
                     }
-                    null -> step("audio helper did not start from ${if (n == 0) "the app folder" else TMP_APK}: ${helperDiagnosis(adb)}")
+                    null -> step("audio helper did not start (way ${n + 1}): ${helperDiagnosis(adb)}")
                 }
             }
-            Result.Failed("audio helper did not start: ${helperDiagnosis(adb)}")
+            // Run the helper in the foreground once: whatever stops it is printed straight back.
+            val check = runCatching {
+                shell(adb, "T=$(command -v timeout); CLASSPATH='${if (copied) TMP_APK else apk}' ${'$'}T ${'$'}{T:+40} app_process /system/bin ${ShellServerMain::class.java.name} --check 2>&1 | tail -c 900; echo \"exit=$?\"")
+            }.getOrElse { "self-test could not run: ${it.message}" }.replace(Regex("\\s+"), " ").trim()
+            step("self-test: ${check.take(400)}")
+            Result.Failed("audio helper did not start. Self-test: ${check.take(500)} | ${helperDiagnosis(adb)}")
         } catch (e: io.github.muntashirakon.adb.AdbPairingRequiredException) {
             step("adbd says this phone must be paired again")
             prefs(context).edit().putBoolean(KEY_PAIRED, false).apply()
@@ -283,21 +295,26 @@ object ShellLauncher {
             shell(
                 adb,
                 "echo \"running=$(ps -A 2>/dev/null | grep -c $PROCESS_NAME)\"; echo \"log: $(tail -c 500 $HELPER_LOG 2>/dev/null)\"; " +
-                    "echo \"system: $(logcat -d -t 600 2>/dev/null | grep -E 'VaaniFlowShell|AndroidRuntime|$PROCESS_NAME' | tail -6)\"",
+                    "echo \"system: $(logcat -d -t 3000 2>/dev/null | grep -v -E 'adbd|ShellLauncher|CallDiagnostics' | grep -E 'VaaniFlowShell|AndroidRuntime|app_process|$PROCESS_NAME|ShellServerMain' | tail -6)\"",
             )
         }.getOrDefault("")
         return out.replace(Regex("\\s+"), " ").trim().take(900).ifBlank { "no output" }
     }
 
-    private fun launchCommand(apk: String, client: ShellClient): String {
+    private fun launchCommand(apk: String, client: ShellClient, plainNohup: Boolean = false): String {
         val main = ShellServerMain::class.java.name
         // Process names are truncated to 15 chars (`pkill -x` never matches); match the cmdline
         // instead, anchored so the launching shell's own command line can't match. Output goes
         // to a log file so a start that fails can say why. nohup where setsid is missing.
-        val detach = "$(command -v setsid || command -v nohup)"
-        return "pkill -f '^$PROCESS_NAME'; sleep 0.3; " +
-            "CLASSPATH='$apk' $detach app_process /system/bin --nice-name=$PROCESS_NAME $main " +
-            "${client.port} '${client.token}' ${client.version} </dev/null >$HELPER_LOG 2>&1 &"
+        val start = "CLASSPATH='$apk' app_process /system/bin --nice-name=$PROCESS_NAME $main " +
+            "${client.port} '${client.token}' ${client.version}"
+        val kill = "pkill -f '^$PROCESS_NAME'; sleep 0.3; "
+        return if (plainNohup) {
+            "$kill(nohup sh -c \"$start\" </dev/null >$HELPER_LOG 2>&1 &) ; sleep 0.5"
+        } else {
+            val detach = "$(command -v setsid || command -v nohup)"
+            "$kill$detach $start </dev/null >$HELPER_LOG 2>&1 &"
+        }
     }
 
     /** adbd in classic TCP mode, reachable over loopback on any network. */
