@@ -41,6 +41,7 @@ export class MediaLink {
 
   connect(): void {
     if (this.closed) return;
+    this.options.log?.(`MediaLink connecting to ${this.options.url}`);
     const ws = new WebSocket(this.options.url, { headers: { "x-api-key": this.options.apiKey } });
     this.ws = ws;
     ws.on("message", (data: RawData, isBinary) => {
@@ -55,8 +56,13 @@ export class MediaLink {
       } catch {
         return;
       }
+      this.options.log?.(`MediaLink received control message: ${control.type}`);
       if (control.type === "start") this.onStart();
       if (control.type === "stop") this.lost("phone audio stopped");
+    });
+    ws.on("open", () => {
+      if (this.ws !== ws) return;
+      this.options.log?.(`MediaLink WebSocket opened, readyState=${ws.readyState}`);
     });
     ws.on("close", (code) => {
       if (this.ws !== ws || this.closed) return;
@@ -102,6 +108,7 @@ export class MediaLink {
     const resumed = this.started;
     this.started = true;
     this.live = true;
+    this.options.log?.(`MediaLink onStart: live=${this.live}, wsReadyState=${this.ws?.readyState}, resumed=${resumed}`);
     if (this.lostAt !== undefined) this.options.log?.(`phone audio back after ${Date.now() - this.lostAt} ms`);
     this.lostAt = undefined;
     clearTimeout(this.graceTimer);

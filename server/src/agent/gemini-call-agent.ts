@@ -266,10 +266,12 @@ export class GeminiCallAgent {
   }
 
   private connectMedia(): void {
+    console.log(`agent ${this.options.callId}: Connecting MediaLink to ${this.options.mediaUrl}`);
     this.media = new MediaLink({
       url: this.options.mediaUrl,
       apiKey: this.options.apiKey,
       onStart: (resumed) => {
+        console.log(`agent ${this.options.callId}: MediaLink onStart called, resumed=${resumed}, phoneLive was=${this.phoneLive}`);
         this.phoneLive = true;
         this.status = "live";
         this.lastCallerAt = Date.now();
@@ -280,6 +282,7 @@ export class GeminiCallAgent {
         if (this.phoneLive) this.sendCallerAudio(pcm);
       },
       onPause: () => {
+        console.log(`agent ${this.options.callId}: MediaLink onPause - phoneLive was=${this.phoneLive}`);
         this.phoneLive = false;
       },
       onGone: (reason) => this.fail(new Error(reason)),
@@ -291,6 +294,7 @@ export class GeminiCallAgent {
   /** The caller hears nothing until the model speaks, so prompt it to open the conversation. */
   private greet(): void {
     if (this.greeted || !this.session) return;
+    console.log(`agent ${this.options.callId}: Sending greeting to Gemini, phoneLive=${this.phoneLive}, sessionExists=${!!this.session}`);
     this.greeted = true;
     const history = this.options.history ?? [];
     const text = history.length
@@ -300,6 +304,7 @@ export class GeminiCallAgent {
       : openingCue(this.options, this.callerHint());
     try {
       this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
+      console.log(`agent ${this.options.callId}: Greeting sent successfully to Gemini`);
     } catch (error) {
       // The connection is being replaced; the new one greets.
       this.greeted = false;
@@ -373,7 +378,10 @@ export class GeminiCallAgent {
   }
 
   private onGemini(message: LiveServerMessage): void {
-    if (message.setupComplete) this.setupDone = true;
+    if (message.setupComplete) {
+      this.setupDone = true;
+      console.log(`agent ${this.options.callId}: Gemini Live setup complete`);
+    }
     const update = message.sessionResumptionUpdate;
     if (update?.resumable && update.newHandle) this.resumeHandle = update.newHandle;
     // Gemini closes long connections and warns first: move to a new connection now.
@@ -383,7 +391,10 @@ export class GeminiCallAgent {
       // After end_call the goodbye is already spoken; drop anything the model adds.
       if (!this.hangupRequested) {
         for (const part of content.modelTurn?.parts ?? []) {
-          if (part.inlineData?.data) this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
+          if (part.inlineData?.data) {
+            console.log(`agent ${this.options.callId}: Gemini sent audio part, phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive ?? false}`);
+            this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
+          }
         }
         if (content.outputTranscription?.text) this.appendTranscript("agent", content.outputTranscription.text);
       }
@@ -462,15 +473,25 @@ export class GeminiCallAgent {
     const rate = Number(/rate=(\d+)/.exec(mimeType ?? "")?.[1] ?? 24000);
     const pcm = Buffer.from(base64, "base64");
     const resampled = rate === PHONE_RATE ? pcm : this.resampler.process(pcm);
+    console.log(`agent ${this.options.callId}: Gemini audio chunk: ${pcm.length} bytes (${base64.length} base64), rate=${rate}, resampled=${resampled.length} bytes`);
     this.outgoing = Buffer.concat([this.outgoing, resampled]);
+    let framesSent = 0;
     while (this.outgoing.length >= FRAME_BYTES) {
       this.sendToPhone(this.outgoing.subarray(0, FRAME_BYTES));
       this.outgoing = this.outgoing.subarray(FRAME_BYTES);
+      framesSent++;
+    }
+    if (framesSent > 0) {
+      console.log(`agent ${this.options.callId}: Sent ${framesSent} frames to phone, ${this.outgoing.length} bytes remaining in buffer`);
     }
   }
 
   private sendToPhone(frame: Buffer): void {
-    if (!this.media?.send(frame)) return;
+    const sent = this.media?.send(frame);
+    if (!sent) {
+      console.warn(`agent ${this.options.callId}: Frame NOT sent! phoneLive=${this.phoneLive}, mediaExists=${!!this.media}, mediaIsLive=${this.media?.isLive ?? false}`);
+      return;
+    }
     const now = Date.now();
     this.lastAgentAt = now;
     this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
