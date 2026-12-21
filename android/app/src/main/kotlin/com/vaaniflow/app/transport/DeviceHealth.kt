@@ -36,7 +36,7 @@ object DeviceHealth {
             )
         }
         // Why call audio is down, and the last start attempt's steps (dashboard → Phones).
-        com.vaaniflow.app.shell.ShellLauncher.lastReason()?.let { json.put("audioError", it.take(200)) }
+        com.vaaniflow.app.shell.ShellLauncher.lastReason()?.let { json.put("audioError", it.take(900)) }
         com.vaaniflow.app.shell.ShellLauncher.lastLog.takeIf { it.isNotEmpty() }
             ?.let { json.put("audioLog", it.takeLast(12).joinToString("\n").take(1500)) }
         // What happened on the last AI calls (app and audio helper), for the dashboard's Phones page.

@@ -22,30 +22,72 @@ object ShellServerMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // stdout/stderr go to the helper's log file: the app reads it when a start fails, so
+        // every step and any crash must be written there (Log.* only reaches logcat).
+        say("starting: uid=${Process.myUid()} sdk=${android.os.Build.VERSION.SDK_INT} ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            say("crash in ${thread.name}: ${error.stackTraceToString().take(1500)}")
+            if (thread.name == "main") exitProcess(2)
+        }
+        try {
+            run(args)
+        } catch (error: Throwable) {
+            say("failed: ${error.stackTraceToString().take(1500)}")
+            exitProcess(3)
+        }
+    }
+
+    private fun run(args: Array<String>) {
         val port = args.getOrNull(0)?.toIntOrNull() ?: exitWith("missing port")
         val token = args.getOrNull(1) ?: exitWith("missing token")
         val version = args.getOrNull(2)?.toLongOrNull() ?: 0L
 
-        val context = runCatching { ShellRuntime.install() }
-            .onFailure { Log.e(TAG, "shell context unavailable", it) }
-            .getOrNull()
-        // A helper killed mid-call may have left the call volume muted.
-        runCatching { com.vaaniflow.app.audio.HandsetSilencer.restoreLeftover(context) }
-        val engine = CallAudioEngine(context)
+        val context = try {
+            ShellRuntime.install()
+        } catch (error: Throwable) {
+            say("shell context unavailable (audio may still work): $error")
+            null
+        }
+        // A helper killed mid-call may have left the call volume down.
+        try {
+            com.vaaniflow.app.audio.HandsetSilencer.restoreLeftover(context)
+        } catch (error: Throwable) {
+            say("restoring the call volume failed: $error")
+        }
+        // The control channel must come up even if the audio engine can't be built: the app
+        // then sees the reason instead of a helper that silently isn't there.
+        val engine: CallAudioEngine? = try {
+            CallAudioEngine(context)
+        } catch (error: Throwable) {
+            say("audio engine unavailable: ${error.stackTraceToString().take(800)}")
+            null
+        }
         val server = try {
             ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"))
         } catch (e: Exception) {
             exitWith("cannot bind 127.0.0.1:$port: $e")
         }
-        Log.i(TAG, "listening on 127.0.0.1:$port uid=${Process.myUid()} version=$version")
+        say("listening on 127.0.0.1:$port version=$version engine=${engine != null}")
 
         while (true) {
-            val socket = server.accept()
+            val socket = try {
+                server.accept()
+            } catch (error: Exception) {
+                say("accept failed: $error")
+                Thread.sleep(200)
+                continue
+            }
             Thread({ serve(socket, token, version, engine) }, "shell-control").start()
         }
     }
 
-    private fun serve(socket: Socket, token: String, version: Long, engine: CallAudioEngine) {
+    private fun say(text: String) {
+        Log.i(TAG, text)
+        println(text)
+        System.out.flush()
+    }
+
+    private fun serve(socket: Socket, token: String, version: Long, engine: CallAudioEngine?) {
         socket.use {
             socket.soTimeout = 10_000
             val reader = socket.getInputStream().bufferedReader()
@@ -61,17 +103,18 @@ object ShellServerMain {
         }
     }
 
-    private fun handle(request: JSONObject, version: Long, engine: CallAudioEngine): JSONObject {
+    private fun handle(request: JSONObject, version: Long, engine: CallAudioEngine?): JSONObject {
         val ok = JSONObject().put("ok", true)
         when (request.getString("op")) {
-            "ping" -> ok.put("uid", Process.myUid()).put("version", version).put("callId", engine.activeCallId())
+            "ping" -> ok.put("uid", Process.myUid()).put("version", version).put("callId", engine?.activeCallId())
+                .put("engine", engine != null)
                 .put("events", org.json.JSONArray(com.vaaniflow.app.audio.HelperLog.recent()))
             "callkey" -> {
                 val code = Runtime.getRuntime().exec(arrayOf("input", "keyevent", "KEYCODE_CALL")).waitFor()
                 com.vaaniflow.app.audio.HelperLog.note("pressed the call key (exit $code)")
                 if (code != 0) return JSONObject().put("ok", false).put("error", "input exited $code")
             }
-            "start" -> engine.start(
+            "start" -> (engine ?: return JSONObject().put("ok", false).put("error", "audio engine unavailable on this phone (see the helper log)")).start(
                 CallAudioEngine.Target(
                     callId = request.getString("callId"),
                     mediaUrl = request.getString("mediaUrl"),
@@ -80,9 +123,9 @@ object ShellServerMain {
                     foreground = request.optBoolean("foreground", false),
                 ),
             )
-            "stop" -> engine.stop(request.optString("callId").takeIf { it.isNotEmpty() })
+            "stop" -> engine?.stop(request.optString("callId").takeIf { it.isNotEmpty() })
             "exit" -> Thread {
-                engine.stop()
+                engine?.stop()
                 Thread.sleep(200)
                 exitProcess(0)
             }.start()

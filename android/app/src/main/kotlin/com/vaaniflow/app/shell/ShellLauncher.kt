@@ -33,6 +33,7 @@ object ShellLauncher {
     private const val PROCESS_NAME = "vaaniflow_shell"
     private const val TCP_PORT = 5555
     private const val TMP_APK = "/data/local/tmp/vaaniflow_shell.apk"
+    private const val HELPER_START_MS = 45_000L
     private const val HELPER_LOG = "/data/local/tmp/vaaniflow_shell.log"
     private const val LOOPBACK_TIMEOUT_MS = 4_000L
     /** mDNS finding Wireless debugging is slow on some phones: a few tries before giving up. */
@@ -43,8 +44,8 @@ object ShellLauncher {
     private const val SCAN_FROM = 32_768
     private const val SCAN_TO = 60_999
     /** Longest one start attempt may take, on Wi-Fi and in the no-Wi-Fi mode (local hotspot). */
-    private const val ONLINE_LIMIT_MS = 120_000L
-    private const val OFFLINE_LIMIT_MS = 170_000L
+    private const val ONLINE_LIMIT_MS = 200_000L
+    private const val OFFLINE_LIMIT_MS = 250_000L
 
     sealed interface Result {
         data object Running : Result
@@ -219,7 +220,7 @@ object ShellLauncher {
                 }
                 val out = shell(adb, launchCommand(path, client))
                 if (out.isNotBlank()) step("launch output: ${out.trim().take(200)}")
-                when (waitForHelper(client)) {
+                when (waitForHelper(client, adb)) {
                     true -> {
                         step("audio helper running" + if (n > 0) " (from $TMP_APK)" else "")
                         return Result.Running
@@ -250,25 +251,42 @@ object ShellLauncher {
      * restarted), null: never answered. Loading the app's code without a precompiled copy takes
      * several seconds on slower phones, so this waits up to 20 s.
      */
-    private fun waitForHelper(client: ShellClient): Boolean? {
-        repeat(100) {
+    private fun waitForHelper(client: ShellClient, adb: GatewayAdbManager): Boolean? {
+        // A fresh install has no precompiled code for the helper: the first start can take
+        // half a minute on slower phones. Keep waiting while its process exists.
+        val started = System.currentTimeMillis()
+        while (System.currentTimeMillis() - started < HELPER_START_MS) {
             if (client.isRunning()) {
                 // Some phones restart adbd a moment later (USB setting applied late), which
                 // ends the helper: make sure it is still up before saying it runs.
                 Thread.sleep(4_000)
                 return client.isRunning()
             }
-            Thread.sleep(200)
+            Thread.sleep(300)
+            val elapsed = System.currentTimeMillis() - started
+            if (elapsed > 8_000 && elapsed % 4_000 < 300 && !helperProcessExists(adb)) {
+                step("helper process ended after ${elapsed / 1000} s")
+                return null
+            }
         }
         return null
     }
 
+    private fun helperProcessExists(adb: GatewayAdbManager): Boolean = runCatching {
+        shell(adb, "ps -A -o ARGS 2>/dev/null | grep -c '^$PROCESS_NAME' || ps -A | grep -c '$PROCESS_NAME'").trim()
+            .lineSequence().firstOrNull()?.trim()?.toIntOrNull()?.let { it > 0 } ?: true
+    }.getOrDefault(true)
+
     /** The helper's own last words (its log file) and whether its process exists. */
     private fun helperDiagnosis(adb: GatewayAdbManager): String {
         val out = runCatching {
-            shell(adb, "echo ps=$(pgrep -f '^$PROCESS_NAME' | head -1); tail -c 400 $HELPER_LOG 2>/dev/null")
+            shell(
+                adb,
+                "echo \"running=$(ps -A 2>/dev/null | grep -c $PROCESS_NAME)\"; echo \"log: $(tail -c 500 $HELPER_LOG 2>/dev/null)\"; " +
+                    "echo \"system: $(logcat -d -t 600 2>/dev/null | grep -E 'VaaniFlowShell|AndroidRuntime|$PROCESS_NAME' | tail -6)\"",
+            )
         }.getOrDefault("")
-        return out.replace(Regex("\\s+"), " ").trim().take(300).ifBlank { "no output" }
+        return out.replace(Regex("\\s+"), " ").trim().take(900).ifBlank { "no output" }
     }
 
     private fun launchCommand(apk: String, client: ShellClient): String {
