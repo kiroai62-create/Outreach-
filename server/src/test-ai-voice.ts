@@ -244,7 +244,7 @@ export class AIVoiceTester {
           direction: call.direction,
           state: call.state,
           remoteNumber: call.remoteNumber,
-          startedAt: call.startedAt,
+          createdAt: call.createdAt,
           answeredAt: call.answeredAt,
           endedAt: call.endedAt,
           agent: {
@@ -359,7 +359,7 @@ export function createTestRoutes(agentManager: AgentManager, state: StateStore) 
 
     // List recent calls
     listCalls: async (req: Request, res: Response) => {
-      const limit = parseInt(req.query.limit as string) || 10;
+      const limit = parseInt(String(req.query.limit || "10"));
       const result = await tester.listRecentCalls(limit);
       res.json(result);
     },
