@@ -105,6 +105,7 @@ class CallAudioEngine(private val context: Context?) {
         private var quietIdleMs = 0L
         private var heardWhileSilenced = 0L
         private val failedWays = mutableSetOf<HandsetSilencer.Way>()
+        private val gain = AutoGain()
         private val threads = mutableListOf<Thread>()
 
         fun start() {
@@ -132,7 +133,10 @@ class CallAudioEngine(private val context: Context?) {
 
         private fun applyMode() {
             if (foreground) {
-                if (silencer.engaged == null) silenceDueAt = SystemClock.elapsedRealtime() + SILENCE_DELAY_MS
+                // A way that worked on this phone before is used at once; a first try waits a
+                // moment so the caller's first words show that capture works.
+                val delay = if (HandsetSilencer.preferred() != null) 0L else SILENCE_DELAY_MS
+                if (silencer.engaged == null) silenceDueAt = SystemClock.elapsedRealtime() + delay
             } else {
                 silenceDueAt = 0
                 unsilence()
@@ -222,6 +226,8 @@ class CallAudioEngine(private val context: Context?) {
                 failures = 0
                 val now = SystemClock.elapsedRealtime()
                 lastCaptureAt = now
+                // The phone's call volume is at its lowest: the AI gets the caller at a normal level.
+                if (silencer.needsGain) gain.apply(frame, read) else gain.reset()
                 if (hasSound(frame)) {
                     lastSoundAt = now
                     if (silencer.engaged == null) heardBefore = true
@@ -407,8 +413,13 @@ class CallAudioEngine(private val context: Context?) {
                 silence()
                 return
             }
-            if (silencer.engaged == null || silencedAt == 0L || now - silencedAt < SILENCE_SETTLE_MS) return
-            silencer.keep()
+            if (silencer.engaged == null || silencedAt == 0L) return
+            // Telecom keeps taking the audio mode back: this way does not hold here, try the next.
+            if (!silencer.keep()) {
+                giveUpWay(now)
+                return
+            }
+            if (now - silencedAt < SILENCE_SETTLE_MS) return
             val heardNow = now - lastSoundAt < WATCHDOG_MS * 2
             if (heardNow) {
                 quietIdleMs = 0
@@ -419,17 +430,19 @@ class CallAudioEngine(private val context: Context?) {
             val agentSpeaking = playbackQueue.isNotEmpty() || queuedFrames() > UNDERRUN_FRAMES
             if (!agentSpeaking) quietIdleMs += WATCHDOG_MS
             val limit = if (heardBefore) NOT_HEARD_MS else NOT_HEARD_UNPROVEN_MS
-            if (heardWhileSilenced < HEARD_OK_MS && quietIdleMs > limit) {
-                val way = silencer.failed() ?: return
-                failedWays += way
-                silencedAt = 0
-                if (way == HandsetSilencer.Way.REDIRECT) {
-                    requestRecordRebuild()
-                    requestTrackRebuild()
-                }
-                // Try the next way, if this phone has one left.
-                silenceDueAt = now + WATCHDOG_MS
+            if (heardWhileSilenced < HEARD_OK_MS && quietIdleMs > limit) giveUpWay(now)
+        }
+
+        /** Undo the current way (it broke something), and try the next one this phone has. */
+        private fun giveUpWay(now: Long) {
+            val way = silencer.failed() ?: return
+            failedWays += way
+            silencedAt = 0
+            if (way == HandsetSilencer.Way.REDIRECT) {
+                requestRecordRebuild()
+                requestTrackRebuild()
             }
+            silenceDueAt = now + WATCHDOG_MS
         }
 
         // ---- media WebSocket ----
@@ -548,7 +561,7 @@ class CallAudioEngine(private val context: Context?) {
         /** Capture and playback are rebuilt after silencing; give them this long first. */
         const val SILENCE_SETTLE_MS = 1_500L
         /** The caller not heard for this long (AI not speaking) means silencing broke capture. */
-        const val NOT_HEARD_MS = 5_000L
+        const val NOT_HEARD_MS = 4_000L
         const val NOT_HEARD_UNPROVEN_MS = 8_000L
         /** Heard for this long while silenced: the way works on this phone. */
         const val HEARD_OK_MS = 3_000L
@@ -563,6 +576,38 @@ class CallAudioEngine(private val context: Context?) {
         fun hasSound(frame: ByteArray): Boolean {
             for (b in frame) if (b.toInt() != 0) return true
             return false
+        }
+
+        /**
+         * Makes quiet capture loud enough for speech recognition: a slow gain towards a normal
+         * speech level, at most 12x, that never clips. Used only while the call volume is lowered.
+         */
+        class AutoGain {
+            private var gain = 4.0
+
+            fun reset() {
+                gain = 4.0
+            }
+
+            fun apply(frame: ByteArray, length: Int) {
+                var peak = 1
+                for (i in 0 until length - 1 step 2) {
+                    val v = kotlin.math.abs(((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt())
+                    if (v > peak) peak = v
+                }
+                // Speech only: line noise is left as it is.
+                if (peak > 60) {
+                    val wanted = (12_000.0 / peak).coerceIn(1.0, 12.0)
+                    gain += (wanted - gain) * (if (wanted < gain) 0.5 else 0.05)
+                }
+                val g = gain.coerceAtMost(32_000.0 / peak)
+                for (i in 0 until length - 1 step 2) {
+                    val v = ((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt()
+                    val out = (v * g).toInt().coerceIn(-32_768, 32_767)
+                    frame[i] = (out and 0xFF).toByte()
+                    frame[i + 1] = ((out shr 8) and 0xFF).toByte()
+                }
+            }
         }
 
         fun telephonyOutput(): AudioDeviceInfo? {

@@ -11,78 +11,104 @@ import java.io.File
  *
  * Normally an AI call moves into background audio processing and the phone plays nothing. Some
  * phones (Xiaomi/Poco HyperOS among them) ignore that request; the call stays a normal call and
- * the phone's earpiece or loudspeaker plays the caller. Two ways to silence it, tried in order:
+ * the phone's earpiece or loudspeaker plays the caller. Three ways to silence it, tried in order:
  *
- *  1. REDIRECT: the audio mode Android itself uses for background audio processing
- *     (MODE_CALL_REDIRECT, Android 13+). The call's audio goes to the telephony devices the AI
- *     uses, not to the speaker or the microphone. Android returns the mode when the helper ends.
- *  2. MUTE: the voice-call volume at zero. On some phones capture is taken after the volume,
- *     so the AI would not hear the caller either.
+ *  1. REDIRECT: the audio mode Android uses to hand call audio to an app (MODE_CALL_REDIRECT,
+ *     Android 13+). Nothing plays on the phone. Telecom may take the mode back; then it failed.
+ *  2. MUTE: voice-call volume at zero. On some phones capture is taken after the volume, so the
+ *     AI would not hear the caller either; then it failed.
+ *  3. LOW: voice-call volume at its lowest step. The phone is nearly silent; the engine makes the
+ *     captured caller louder again for the AI ([needsGain]).
  *
- * The audio engine watches whether the caller can still be heard after silencing. If not, it
- * calls [failed]: the way is undone, counted against this phone, and the next one is tried. A way
- * that fails on two calls is not used on this phone again; one that works resets its count.
- * When no way works the phone plays the call as before, so the AI can always hear the caller.
+ * The engine checks that the AI still hears the caller after silencing and calls [failed] when it
+ * does not: the way is undone, never used on this phone again, and the next one is tried. A way
+ * that works is remembered ([preferred]) and used from the first second of the next calls.
+ * If no way works the phone plays the call, so the AI can always hear the caller.
  */
 class HandsetSilencer(context: Context?) {
-    enum class Way { REDIRECT, MUTE }
+    enum class Way { REDIRECT, MUTE, LOW }
 
     private val audio = context?.getSystemService(AudioManager::class.java)
+    private var reverts = 0
 
     @Volatile
     var engaged: Way? = null
         private set
+
+    /** Captured audio must be amplified for the AI while this way is on. */
+    val needsGain: Boolean get() = engaged == Way.LOW
 
     /** Silences the phone with the first way that may work here. Null when none is left. */
     @Synchronized
     fun engage(skip: Set<Way> = emptySet()): Way? {
         val am = audio ?: return null
         if (engaged != null) return engaged
-        for (way in Way.values()) {
+        val order = listOfNotNull(preferred()) + Way.values().filter { it != preferred() }
+        for (way in order) {
             if (way in skip || !usable(way)) continue
-            val ok = runCatching { if (way == Way.REDIRECT) redirect(am) else mute(am) }
+            val ok = runCatching {
+                when (way) {
+                    Way.REDIRECT -> redirect(am)
+                    Way.MUTE -> lowerVolume(am, toZero = true)
+                    Way.LOW -> lowerVolume(am, toZero = false)
+                }
+            }
                 .onFailure { HelperLog.note("silencing by ${way.name.lowercase()} refused: ${it.message ?: it}") }
                 .getOrDefault(false)
             if (ok) {
                 engaged = way
+                reverts = 0
                 HelperLog.note("handset silenced by ${way.name.lowercase()} (mode=${am.mode}, volume=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)})")
                 return way
             }
+            HelperLog.note("silencing by ${way.name.lowercase()} did not take effect")
         }
-        HelperLog.note("no way to silence the handset on this phone; it plays the call")
+        HelperLog.note("no way left to silence the handset on this phone; it plays the call")
         return null
     }
 
-    /** Telecom or the user may undo it during the call (a route change, the volume keys): redo it. */
+    /**
+     * Keeps it in place: Telecom or the volume keys may undo it during the call. False when
+     * Telecom keeps taking the audio mode back, so REDIRECT does not work on this phone.
+     */
     @Synchronized
-    fun keep() {
-        val am = audio ?: return
+    fun keep(): Boolean {
+        val am = audio ?: return true
         when (engaged) {
             Way.REDIRECT -> if (am.mode != MODE_CALL_REDIRECT) {
+                reverts++
+                if (reverts >= 2) return false
                 runCatching { am.mode = MODE_CALL_REDIRECT }
             }
-            Way.MUTE -> {
-                val loud = runCatching { !am.isStreamMute(AudioManager.STREAM_VOICE_CALL) && am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0 }.getOrDefault(false)
-                if (loud) applyMute(am)
+            Way.MUTE -> if (runCatching { am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0 }.getOrDefault(false)) {
+                runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
+            }
+            Way.LOW -> {
+                val low = lowest(am)
+                if (runCatching { am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > low }.getOrDefault(false)) {
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, low, 0) }
+                }
             }
             null -> Unit
         }
+        return true
     }
 
-    /** The caller could be heard while silenced: this way works on this phone. */
+    /** The caller is heard while silenced: use this way from the start of the next calls. */
     @Synchronized
     fun worked() {
         val way = engaged ?: return
-        if (failures(way) > 0) counter(way).delete()
-        HelperLog.note("caller heard with the handset silenced by ${way.name.lowercase()}")
+        if (preferred() != way) runCatching { PREFERRED.writeText(way.name) }
+        HelperLog.note("caller heard with the handset silenced by ${way.name.lowercase()}; using it on the next calls")
     }
 
-    /** The caller went silent for the AI after silencing: undo this way and remember it. */
+    /** The AI stopped hearing the caller after silencing: undo this way and never use it here again. */
     @Synchronized
     fun failed(): Way? {
         val way = engaged ?: return null
         HelperLog.note("caller not heard after silencing by ${way.name.lowercase()}; undoing it")
-        runCatching { counter(way).writeText("${failures(way) + 1}") }
+        runCatching { failedFile(way).writeText("1") }
+        if (preferred() == way) runCatching { PREFERRED.delete() }
         release()
         return way
     }
@@ -92,54 +118,63 @@ class HandsetSilencer(context: Context?) {
     fun release() {
         val am = audio ?: return
         when (engaged ?: return) {
-            Way.REDIRECT -> runCatching { am.mode = AudioManager.MODE_NORMAL } // gives the mode back to Telecom
-            Way.MUTE -> restoreVolume(am)
+            Way.REDIRECT -> runCatching { am.mode = AudioManager.MODE_NORMAL } // hands the mode back to Telecom
+            Way.MUTE, Way.LOW -> restoreVolume(am)
         }
         engaged = null
     }
 
-    private fun usable(way: Way): Boolean = when (way) {
-        Way.REDIRECT -> Build.VERSION.SDK_INT >= 33 && failures(way) < GIVE_UP_AFTER
-        Way.MUTE -> failures(way) < GIVE_UP_AFTER && !LEGACY_NO_MUTE.exists()
+    private fun usable(way: Way): Boolean = !failedFile(way).exists() && when (way) {
+        Way.REDIRECT -> Build.VERSION.SDK_INT >= 33
+        Way.MUTE -> !LEGACY_NO_MUTE.exists()
+        Way.LOW -> true
     }
 
     private fun redirect(am: AudioManager): Boolean {
         am.mode = MODE_CALL_REDIRECT
+        Thread.sleep(150)
         return am.mode == MODE_CALL_REDIRECT
     }
 
-    private fun mute(am: AudioManager): Boolean {
-        val saved = JSONObject()
-            .put("volume", am.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
-            .put("muted", am.isStreamMute(AudioManager.STREAM_VOICE_CALL))
-        runCatching { VOLUME_FILE.writeText(saved.toString()) }
-        applyMute(am)
-        return am.isStreamMute(AudioManager.STREAM_VOICE_CALL) || am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == 0
+    private fun lowerVolume(am: AudioManager, toZero: Boolean): Boolean {
+        if (!VOLUME_FILE.exists()) {
+            val saved = JSONObject()
+                .put("volume", am.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
+                .put("muted", am.isStreamMute(AudioManager.STREAM_VOICE_CALL))
+            runCatching { VOLUME_FILE.writeText(saved.toString()) }
+        }
+        val target = if (toZero) 0 else lowest(am)
+        if (toZero) runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0) }
+        else runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0) }
+        runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0) }
+        val now = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        return if (toZero) now == 0 || am.isStreamMute(AudioManager.STREAM_VOICE_CALL) else now <= target
     }
 
     companion object {
         /** AudioManager.MODE_CALL_REDIRECT (Android 13). */
         private const val MODE_CALL_REDIRECT = 5
-        private const val GIVE_UP_AFTER = 2
         private val VOLUME_FILE = File("/data/local/tmp/vaaniflow_call_volume.json")
+        private val PREFERRED = File("/data/local/tmp/vaaniflow_silence_way")
         /** Written by version 1.2.0 when muting silenced the caller on this phone. */
         private val LEGACY_NO_MUTE = File("/data/local/tmp/vaaniflow_no_mute")
 
-        private fun counter(way: Way) = File("/data/local/tmp/vaaniflow_silence_${way.name.lowercase()}")
-        private fun failures(way: Way): Int = runCatching { counter(way).readText().trim().toInt() }.getOrDefault(0)
+        private fun failedFile(way: Way) = File("/data/local/tmp/vaaniflow_silence_failed_${way.name.lowercase()}")
 
-        /** A helper that died mid-call left the call volume muted: put it back. (The mode returns by itself.) */
+        /** The way that worked on this phone before, if any. */
+        fun preferred(): Way? = runCatching { Way.valueOf(PREFERRED.readText().trim()) }.getOrNull()
+            ?.takeIf { !failedFile(it).exists() }
+
+        private fun lowest(am: AudioManager): Int =
+            maxOf(1, runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(1))
+
+        /** A helper that died mid-call left the call volume down: put it back. (The mode returns by itself.) */
         fun restoreLeftover(context: Context?) {
             val am = context?.getSystemService(AudioManager::class.java) ?: return
             if (VOLUME_FILE.exists()) {
-                HelperLog.note("restoring the call volume left muted by an earlier run")
+                HelperLog.note("restoring the call volume left down by an earlier run")
                 restoreVolume(am)
             }
-        }
-
-        private fun applyMute(am: AudioManager) {
-            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0) }
-            runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
         }
 
         private fun restoreVolume(am: AudioManager) {

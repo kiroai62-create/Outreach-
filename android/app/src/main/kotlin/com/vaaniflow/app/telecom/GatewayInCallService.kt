@@ -159,6 +159,7 @@ class GatewayInCallService : InCallService() {
                     .isSuccess
                 CallDiagnostics.note(callId, if (routed) "call active; asked for background audio processing" else "call active; background audio processing refused")
                 if (!routed) {
+                    quietRoute(callId)
                     // The phone plays an ordinary call: the helper keeps the handset silent while the AI talks.
                     CallAudioBridge.onCallActive(callId, foreground = true)
                     return
@@ -173,14 +174,41 @@ class GatewayInCallService : InCallService() {
                         Log.w(TAG, "$callId stayed active; asking again and streaming it with the handset silenced")
                         CallDiagnostics.note(callId, "phone ignored background audio processing; silencing the handset instead")
                         runCatching { enterBackgroundAudioProcessing(latest) }
+                        quietRoute(callId)
                         CallAudioBridge.onCallActive(callId, foreground = true)
                     }
-                }, 1_500)
+                }, 800)
             }
             Call.STATE_AUDIO_PROCESSING -> {
                 CallDiagnostics.note(callId, "call in background audio processing (phone silent)")
                 CallAudioBridge.onCallActive(callId, foreground = false)
             }
+        }
+    }
+
+    /**
+     * An AI call that stayed an ordinary call: never on the loudspeaker. A wired or Bluetooth
+     * headset wins if one is connected, else the earpiece (phones). Tablets without an earpiece
+     * keep their speaker; the helper then silences it.
+     */
+    private fun quietRoute(callId: String) {
+        val state = callAudioState ?: return
+        val mask = state.supportedRouteMask
+        val route = when {
+            mask and android.telecom.CallAudioState.ROUTE_WIRED_HEADSET != 0 -> android.telecom.CallAudioState.ROUTE_WIRED_HEADSET
+            mask and android.telecom.CallAudioState.ROUTE_BLUETOOTH != 0 -> android.telecom.CallAudioState.ROUTE_BLUETOOTH
+            mask and android.telecom.CallAudioState.ROUTE_EARPIECE != 0 -> android.telecom.CallAudioState.ROUTE_EARPIECE
+            else -> null
+        }
+        if (route == null) {
+            CallDiagnostics.note(callId, "no earpiece or headset; the speaker is silenced by the helper")
+            return
+        }
+        if (state.route != route) {
+            @Suppress("DEPRECATION")
+            runCatching { setAudioRoute(route) }
+                .onSuccess { CallDiagnostics.note(callId, "call audio moved off the loudspeaker (route $route)") }
+                .onFailure { CallDiagnostics.note(callId, "could not change the call route: ${it.message}") }
         }
     }
 

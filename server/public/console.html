@@ -1125,12 +1125,12 @@
   <div class="page-head"><div><h1 class="title">Phones</h1><p class="lede">Link Android phones to this server and watch their health. Phones connect out to the server, on Wi-Fi or mobile data.</p></div></div>
   <section class="panel">
     <div class="pair">
-      <div class="qr"><div class="qr-box" id="qr" aria-label="Pairing QR code">Creating code…</div><div class="code" id="pairCode"></div><div class="muted small" id="pairExpiry"></div></div>
+      <div class="qr"><div class="qr-box" id="qr" aria-label="Pairing QR code">Creating code…</div><div class="code" id="pairCode"></div><div class="muted small" id="pairAddress" style="word-break:break-all"></div><div class="muted small" id="pairExpiry"></div></div>
       <div class="steps">
         <h2 style="margin:0 0 12px; font-size:18px">Connect a phone</h2>
         <ol>
-          <li>Install the VaaniFlow app on the Android phone and make it the default phone app.</li>
-          <li>Open the app, go to the <b>VaaniFlow AI</b> tab → <b>Scan QR</b>, and scan this code.</li>
+          <li>Install the app on the Android phone (Releases → Latest Android app).</li>
+          <li>Open the app, AI tab → <b>Connect</b>. Choose <b>Scan QR</b> and scan this code, or choose <b>Type code</b> and type the address and the code below.</li>
           <li>Finish the setup steps in the app. The phone appears below when it connects.</li>
         </ol>
         <label class="lbl" for="publicUrl">Address the phone uses to reach this server</label>
@@ -1879,6 +1879,7 @@ async function createCode() {
     const result = await api("/v1/pairing", { method: "POST", body: JSON.stringify(publicUrl ? { publicUrl } : {}) });
     $("qr").innerHTML = result.qrSvg;
     $("pairCode").textContent = result.code.replace(/(.{4})/, "$1 ");
+    $("pairAddress").textContent = `Address: ${result.publicUrl}`;
     pairing = { deviceIds: new Set(devices.map((d) => d.id)), expiresAt: Date.parse(result.expiresAt) };
     tickExpiry();
   } catch (error) {

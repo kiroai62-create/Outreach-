@@ -95,8 +95,15 @@ jaata hai ya call audio nahi chalta:
 - **Display over other apps: Allow**
 - Recent apps mein app ko **lock** kar dein (card ko neeche kheench kar lock icon).
 
-App kholkar **AI tab → Scan QR**, dashboard ke **Phones** page ka QR scan karein. Setup ke steps app
-mein hi likhe aate hain.
+App kholkar **AI tab → Connect** dabayein. Do tareeke hain:
+
+- **Scan QR:** dashboard ke **Phones** page ka QR scan karein.
+- **Type code:** scanner na chale ("Scanner not available") to ye chunein. Dashboard ke Phones page par QR
+  ke neeche likha **Address** (jaise `https://outreach.apps.bot-hosting.cloud`) aur **8 akshar ka code**
+  (jaise `ABCD 2345`) type karke **Connect** dabayein. Code 10 minute chalta hai; expire ho to dashboard
+  par **New code** dabayein.
+
+Setup ke baaki steps app mein hi likhe aate hain.
 
 **Zaroori check:** phone mein SIM ho aur normal dialer se call lag sakti ho. Kuch tablets (Poco Pad
 ke kuch variants) mein voice calling nahi hoti. Agar normal call nahi lagti to ye system bhi call
@@ -145,6 +152,9 @@ wahan likha aata hai:
 - `call in background audio processing (phone silent)`: sabse achha, pad se koi awaaz nahi aayegi.
 - `handset silenced by redirect` / `by mute`: phone ne normal tareeka mana kiya, app ne doosre tareeke se
   speaker band kiya.
+- `handset silenced by low`: baaki tareeke is phone par nahi chale. Call ki awaaz sabse kam volume par
+  hai (bahut halki, band nahi), aur AI ke liye caller ki awaaz app khud badha deta hai.
+- Jo tareeka ek baar chal gaya, agli calls mein wahi pehle second se lagta hai.
 - `caller not heard after silencing ... undoing it`: us tareeke se AI caller ko sun nahi pa raha tha,
   isliye app ne use hata diya taaki baat chalti rahe. Aisa ho to pad ka speaker bajega.
   Tab pad mein **earphone ya USB-C earphone adapter laga do**: call ki awaaz earphone mein chali

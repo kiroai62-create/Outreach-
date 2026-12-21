@@ -270,10 +270,10 @@ private fun SetupSection(state: HomeState, actions: HomeActions, done: Int) {
     SegmentedGroup(SETUP_STEPS) { i ->
         when (i) {
             0 -> Step(Icons.Rounded.QrCodeScanner, "Connect to your workspace", when {
-                !s.paired -> "Scan the QR code on the dashboard's Phones page"
+                !s.paired -> "Scan the QR, or type the code from the dashboard's Phones page"
                 s.connected -> "Connected to ${s.host}"
                 else -> "${s.host} is not reachable right now"
-            }, s.paired && s.connected, if (s.paired) "Rescan" else "Scan", actions.setup.scanQr)
+            }, s.paired && s.connected, if (s.paired) "Reconnect" else "Connect", actions.setup.scanQr)
             1 -> Step(Icons.Rounded.GraphicEq, "AI call audio", s.audioText, s.audioDone, s.audioAction, actions.setup.audio)
             else -> Step(Icons.Rounded.BatteryChargingFull, "Stay online in the background", s.batteryText, s.batteryDone, s.batteryAction, actions.setup.battery)
         }

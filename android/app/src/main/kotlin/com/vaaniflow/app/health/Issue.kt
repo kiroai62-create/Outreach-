@@ -41,10 +41,10 @@ internal object Issues {
         IssueKind.NOT_CONNECTED, "Connect VaaniFlow to your workspace", "The AI can't answer calls until this phone is connected.",
         listOf(
             "On a computer, open your VaaniFlow dashboard, then Phones, then Show pairing code.",
-            "Tap Scan QR and point the camera at the code.",
+            "Tap Connect, then scan the QR or type the code from the dashboard.",
             "Wait until the AI tab says Connected.",
         ),
-        "Scan QR",
+        "Connect",
     )
     fun licence(message: String?) = Issue(
         IssueKind.LICENCE, "Licence inactive", message ?: "The AI doesn't answer calls on this licence.",

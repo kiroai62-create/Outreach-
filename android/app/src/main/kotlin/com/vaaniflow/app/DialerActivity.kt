@@ -558,14 +558,85 @@ class DialerActivity : ComponentActivity() {
             .onFailure { toast("Open phone Settings, then search for \"Wireless debugging\"") }
     }
 
+    /** Connect to the dashboard: scan its QR, or type the address and the code shown under it. */
     private fun scanPairingQr() {
+        AlertDialog.Builder(this)
+            .setTitle("Connect to your dashboard")
+            .setMessage("Open the dashboard's Phones page. Scan the QR code, or type the address and the 8-letter code shown under it.")
+            .setPositiveButton("Type code") { _, _ -> enterPairingCode() }
+            .setNeutralButton("Scan QR") { _, _ -> startQrScan() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startQrScan() {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-        GmsBarcodeScanning.getClient(this, options).startScan()
-            .addOnSuccessListener { barcode ->
-                val invite = barcode.rawValue?.let(GatewayPairing::parse)
-                if (invite == null) toast("That QR code isn't from a VaaniFlow dashboard") else pairWith(invite)
+        runCatching {
+            GmsBarcodeScanning.getClient(this, options).startScan()
+                .addOnSuccessListener { barcode ->
+                    val invite = barcode.rawValue?.let(GatewayPairing::parse)
+                    if (invite == null) {
+                        toast("That QR code isn't from the dashboard. Type the code instead.")
+                        enterPairingCode()
+                    } else pairWith(invite)
+                }
+                .addOnFailureListener {
+                    // Phones without Google Play services, or with an outdated one, can't scan.
+                    toast("Scanner not available on this phone. Type the code instead.")
+                    enterPairingCode()
+                }
+        }.onFailure {
+            toast("Scanner not available on this phone. Type the code instead.")
+            enterPairingCode()
+        }
+    }
+
+    /** Manual pairing: the dashboard address and the one-time code (or the whole pairing link pasted). */
+    private fun enterPairingCode() {
+        val prefs = getSharedPreferences("pairing", MODE_PRIVATE)
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val address = android.widget.EditText(this).apply {
+            hint = "Dashboard address, e.g. https://outreach.example.com"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+            setText(prefs.getString("server", null) ?: GatewayPairing.serverFromWsUrl(configStore.load().wsUrl).orEmpty())
+        }
+        val code = android.widget.EditText(this).apply {
+            hint = "Code, e.g. ABCD 2345"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine()
+        }
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(android.widget.TextView(this@DialerActivity).apply { text = "Address (same as in the browser)" })
+            addView(address)
+            addView(android.widget.TextView(this@DialerActivity).apply { text = "Code from the Phones page"; setPadding(0, pad / 2, 0, 0) })
+            addView(code)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Connect with a code")
+            .setView(box)
+            .setPositiveButton("Connect", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                // A pasted pairing link works too.
+                val pasted = GatewayPairing.parse(code.text.toString()) ?: GatewayPairing.parse(address.text.toString())
+                val invite = pasted ?: GatewayPairing.manual(address.text.toString(), code.text.toString())
+                when {
+                    invite == null && GatewayPairing.normalizeServer(address.text.toString()) == null -> address.error = "Enter the address, for example https://outreach.example.com"
+                    invite == null -> code.error = "Enter the 8-letter code from the Phones page"
+                    else -> {
+                        prefs.edit().putString("server", invite.serverUrl).apply()
+                        dialog.dismiss()
+                        pairWith(invite)
+                    }
+                }
             }
-            .addOnFailureListener { toast("Scanner unavailable: ${it.message}") }
+        }
+        dialog.show()
     }
 
     /** Scanning the QR with the camera app opens vaaniflow://pair?... directly. */
