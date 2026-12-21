@@ -61,6 +61,7 @@ import { registerOutreachRoutes } from "./outreach/routes.js";
 import type { OutreachStore } from "./outreach/store.js";
 import type { OutreachDialer } from "./outreach/dialer.js";
 import type { SiteKnowledge } from "./outreach/site.js";
+import { createTestRoutes } from "./test-ai-voice.js";
 
 export interface AppDependencies {
   auth: AuthService;
@@ -1284,6 +1285,15 @@ export function createApp(deps: AppDependencies) {
     console.error("unhandled request error", error);
     return response.status(500).json(errorBody("INTERNAL_ERROR", "internal server error"));
   });
+
+  // AI Voice Testing Routes (Production-safe)
+  if (deps.agents && deps.state) {
+    const testRoutes = createTestRoutes(deps.agents, deps.state);
+    app.get("/v1/test/ai-voice", testRoutes.testPage);
+    app.get("/v1/test/ai-voice/config", testRoutes.testConfig);
+    app.get("/v1/test/ai-voice/call/:callId", testRoutes.testCall);
+    app.get("/v1/test/ai-voice/calls", testRoutes.listCalls);
+  }
 
   return app;
 }
