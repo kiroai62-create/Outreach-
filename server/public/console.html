@@ -3594,6 +3594,8 @@ async function startAudio(callId, listen = false) {
     $("micToggle").disabled = false;
     $("audioToggle").textContent = "Stop laptop audio";
   } catch (error) {
+    // Stopped while it was starting (the call ended, or the AI took the call): not an error.
+    if (audio !== state) return;
     stopAudio(`Couldn't start: ${error.message}`);
   }
 }

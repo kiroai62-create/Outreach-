@@ -25,7 +25,7 @@ import { WhatsAppManager, type WaSocketFactory } from "./whatsapp/manager.js";
 import { OutreachStore } from "./outreach/store.js";
 import { OutreachDialer } from "./outreach/dialer.js";
 import { SiteKnowledge, DEFAULT_SITE_URL } from "./outreach/site.js";
-import { createOutreachBridge } from "./outreach/bridge.js";
+import { createOutreachBridge, leadBrief } from "./outreach/bridge.js";
 
 export interface GatewayServerOptions {
   /** Root API key from server/.env; also the one-time setup key for the console password. */
@@ -63,6 +63,8 @@ export interface GatewayServerOptions {
   dataDir?: string;
   /** Tests: a fake WhatsApp socket instead of Baileys, and no reply delay. */
   whatsappSocketFactory?: WaSocketFactory;
+  /** Tests: fake download of WhatsApp photos, PDFs and voice notes. */
+  whatsappMediaDownloader?: (message: any) => Promise<Buffer | undefined>;
   whatsappDelayScale?: number;
   /** Wait after a missed call before the AI calls back (default 15 s; tests use less). */
   callbackDelayMs?: number;
@@ -165,6 +167,13 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
     settings,
     router,
     socketFactory: options.whatsappSocketFactory,
+    // A business called by a campaign writes back on WhatsApp: the AI knows who they are.
+    leadBrief: (scope, phone) => {
+      if (scope !== "default") return undefined;
+      const lead = outreachStore.leadByPhone(phone);
+      return lead ? leadBrief(lead, outreachStore.getCampaign(lead.campaignId)?.city ?? "") : undefined;
+    },
+    mediaDownloader: options.whatsappMediaDownloader,
     delayScale: options.whatsappDelayScale,
     entitled: (scope) => {
       if (scope === "default" || !saasOn) return { ok: true };
@@ -180,7 +189,8 @@ export function createGatewayServer(options: GatewayServerOptions): GatewayServe
         const a = agentsRef?.settings;
         return {
           name: a?.businessName || a?.ownerName || config.get("brandName") || "our team",
-          about: a?.about ?? "",
+          // The same facts the AI uses on outreach calls: the notes plus the website text.
+          about: [a?.about ?? "", site.forPrompt()].map((x) => x.trim()).filter(Boolean).join("\n\n"),
           bookingUrl: a?.bookingUrl ?? "",
           instructions: wa.instructions,
           countryCode: config.get("whatsappCountryCode") || "91",

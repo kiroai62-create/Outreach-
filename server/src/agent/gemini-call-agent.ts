@@ -109,14 +109,13 @@ export class GeminiCallAgent {
   private playbackEndsAt = 0;
   private readonly resampler = new Resampler(24000, PHONE_RATE);
   private outgoing = Buffer.alloc(0);
-  /** Audio frames buffered while waiting for MediaLink to become ready */
-  private audioBuffer: Buffer[] = [];
-  private maxBufferFrames = 500; // ~6 seconds at 16kHz
   /** Quiet-line handling: when the caller or the AI last made a sound, and the nudges so far. */
   private lastCallerAt = 0;
   private lastAgentAt = 0;
   private nudges = 0;
   private quietTimer?: NodeJS.Timeout;
+  /** Audio counted per call, logged once at the end: shows which side of the call lost audio. */
+  private readonly audioStats = { callerBytes: 0, callerSilentBytes: 0, agentBytes: 0, agentDroppedBytes: 0 };
 
   constructor(private readonly options: CallAgentOptions) {
     this.transcript = [...(options.history ?? [])];
@@ -161,6 +160,12 @@ export class GeminiCallAgent {
     this.closed = true;
     if (this.status !== "error") this.status = "ended";
     clearInterval(this.quietTimer);
+    const seconds = (bytes: number) => (bytes / 2 / PHONE_RATE).toFixed(1);
+    const a = this.audioStats;
+    console.log(
+      `agent ${this.options.callId}: audio summary: caller ${seconds(a.callerBytes)} s from the phone (${seconds(a.callerSilentBytes)} s of it digital silence), ` +
+        `AI ${seconds(a.agentBytes)} s sent to the phone, ${seconds(a.agentDroppedBytes)} s not sent (phone audio not connected)`,
+    );
     try { this.session?.close(); } catch { /* already closed */ }
     this.media?.close();
     this.options.onEnded();
@@ -269,37 +274,22 @@ export class GeminiCallAgent {
   }
 
   private connectMedia(): void {
-    console.log(`agent ${this.options.callId}: Connecting MediaLink to ${this.options.mediaUrl}`);
     this.media = new MediaLink({
       url: this.options.mediaUrl,
       apiKey: this.options.apiKey,
       onStart: (resumed) => {
-        console.log(`agent ${this.options.callId}: MediaLink onStart called, resumed=${resumed}, phoneLive was=${this.phoneLive}, buffered=${this.audioBuffer.length} frames`);
         this.phoneLive = true;
         this.status = "live";
         this.lastCallerAt = Date.now();
-        
-        // Flush buffered audio frames that arrived before connection was ready
-        if (this.audioBuffer.length > 0) {
-          console.log(`agent ${this.options.callId}: Flushing ${this.audioBuffer.length} buffered audio frames`);
-          for (const frame of this.audioBuffer) {
-            this.sendFrameToPhone(frame);
-          }
-          this.audioBuffer = [];
-        }
-        
         if (!resumed) this.greet();
         else if (this.greeted) this.cue("[The line dropped for a few seconds and is back now. If you were in the middle of something, say sorry for the break in a few words and continue. Do not greet again.]");
       },
       onAudio: (pcm) => {
-        if (this.phoneLive) {
-          this.sendCallerAudio(pcm);
-        } else {
-          console.warn(`agent ${this.options.callId}: Caller audio received but phoneLive=false, dropping ${pcm.length} bytes`);
-        }
+        this.audioStats.callerBytes += pcm.length;
+        if (isDigitalSilence(pcm)) this.audioStats.callerSilentBytes += pcm.length;
+        if (this.phoneLive) this.sendCallerAudio(pcm);
       },
       onPause: () => {
-        console.log(`agent ${this.options.callId}: MediaLink onPause - phoneLive was=${this.phoneLive}`);
         this.phoneLive = false;
       },
       onGone: (reason) => this.fail(new Error(reason)),
@@ -311,7 +301,6 @@ export class GeminiCallAgent {
   /** The caller hears nothing until the model speaks, so prompt it to open the conversation. */
   private greet(): void {
     if (this.greeted || !this.session) return;
-    console.log(`agent ${this.options.callId}: Sending greeting to Gemini, phoneLive=${this.phoneLive}, sessionExists=${!!this.session}`);
     this.greeted = true;
     const history = this.options.history ?? [];
     const text = history.length
@@ -321,7 +310,6 @@ export class GeminiCallAgent {
       : openingCue(this.options, this.callerHint());
     try {
       this.session.sendClientContent({ turns: [{ role: "user", parts: [{ text }] }], turnComplete: true });
-      console.log(`agent ${this.options.callId}: Greeting sent successfully to Gemini`);
     } catch (error) {
       // The connection is being replaced; the new one greets.
       this.greeted = false;
@@ -362,13 +350,11 @@ export class GeminiCallAgent {
 
   private sendCallerAudio(pcm: Buffer): void {
     if (this.reconnecting) return;
-    console.log(`agent ${this.options.callId}: Sending ${pcm.length} bytes of caller audio to Gemini, sessionExists=${!!this.session}`);
     try {
       this.session?.sendRealtimeInput({
         audio: { data: pcm.toString("base64"), mimeType: `audio/pcm;rate=${PHONE_RATE}` },
       });
-    } catch (error) {
-      console.error(`agent ${this.options.callId}: Failed to send caller audio to Gemini: ${error instanceof Error ? error.message : error}`);
+    } catch {
       /* the connection is closing; the close handler continues or hands the call on */
     }
   }
@@ -397,10 +383,7 @@ export class GeminiCallAgent {
   }
 
   private onGemini(message: LiveServerMessage): void {
-    if (message.setupComplete) {
-      this.setupDone = true;
-      console.log(`agent ${this.options.callId}: Gemini Live setup complete`);
-    }
+    if (message.setupComplete) this.setupDone = true;
     const update = message.sessionResumptionUpdate;
     if (update?.resumable && update.newHandle) this.resumeHandle = update.newHandle;
     // Gemini closes long connections and warns first: move to a new connection now.
@@ -410,10 +393,7 @@ export class GeminiCallAgent {
       // After end_call the goodbye is already spoken; drop anything the model adds.
       if (!this.hangupRequested) {
         for (const part of content.modelTurn?.parts ?? []) {
-          if (part.inlineData?.data) {
-            console.log(`agent ${this.options.callId}: Gemini sent audio part, phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive ?? false}`);
-            this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
-          }
+          if (part.inlineData?.data) this.sendAgentAudio(part.inlineData.data, part.inlineData.mimeType);
         }
         if (content.outputTranscription?.text) this.appendTranscript("agent", content.outputTranscription.text);
       }
@@ -492,65 +472,27 @@ export class GeminiCallAgent {
     const rate = Number(/rate=(\d+)/.exec(mimeType ?? "")?.[1] ?? 24000);
     const pcm = Buffer.from(base64, "base64");
     const resampled = rate === PHONE_RATE ? pcm : this.resampler.process(pcm);
-    console.log(`agent ${this.options.callId}: Gemini audio chunk: ${pcm.length} bytes (${base64.length} base64), rate=${rate}, resampled=${resampled.length} bytes, phoneLive=${this.phoneLive}`);
     this.outgoing = Buffer.concat([this.outgoing, resampled]);
-    let framesSent = 0;
-    let framesBuffered = 0;
     while (this.outgoing.length >= FRAME_BYTES) {
-      const frame = this.outgoing.subarray(0, FRAME_BYTES);
-      const sent = this.sendToPhone(frame);
-      if (sent) {
-        framesSent++;
-      } else {
-        framesBuffered++;
-      }
+      this.sendToPhone(this.outgoing.subarray(0, FRAME_BYTES));
       this.outgoing = this.outgoing.subarray(FRAME_BYTES);
-    }
-    if (framesSent > 0 || framesBuffered > 0) {
-      console.log(`agent ${this.options.callId}: Processed frames - sent=${framesSent}, buffered=${framesBuffered}, total_buffered=${this.audioBuffer.length}, remaining=${this.outgoing.length} bytes`);
     }
   }
 
-  private sendToPhone(frame: Buffer): boolean {
-    // Try to send via MediaLink
-    const sent = this.media?.send(frame);
-    if (sent) {
-      const now = Date.now();
-      this.lastAgentAt = now;
-      this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
-      return true;
+  private sendToPhone(frame: Buffer): void {
+    if (!this.media?.send(frame)) {
+      this.audioStats.agentDroppedBytes += frame.length;
+      return;
     }
-    
-    // MediaLink not ready - buffer the frame
-    if (!this.closed && this.status !== "error") {
-      if (this.audioBuffer.length < this.maxBufferFrames) {
-        this.audioBuffer.push(Buffer.from(frame)); // Clone the buffer
-        return false;
-      } else {
-        console.error(`agent ${this.options.callId}: Audio buffer full! Dropping frame. phoneLive=${this.phoneLive}, mediaIsLive=${this.media?.isLive}`);
-        return false;
-      }
-    }
-    
-    return false;
-  }
-  
-  /** Send a buffered frame directly (called when flushing buffer) */
-  private sendFrameToPhone(frame: Buffer): void {
-    const sent = this.media?.send(frame);
-    if (sent) {
-      const now = Date.now();
-      this.lastAgentAt = now;
-      this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
-    } else {
-      console.warn(`agent ${this.options.callId}: Failed to flush buffered frame!`);
-    }
+    this.audioStats.agentBytes += frame.length;
+    const now = Date.now();
+    this.lastAgentAt = now;
+    this.playbackEndsAt = Math.max(this.playbackEndsAt, now) + (frame.length / 2 / PHONE_RATE) * 1000;
   }
 
   /** Caller started talking over the agent: drop what the phone has queued. */
   private interrupt(): void {
     this.outgoing = Buffer.alloc(0);
-    this.audioBuffer = []; // Clear buffered audio too
     this.playbackEndsAt = Date.now();
     this.media?.sendControl({ type: "clear" });
   }
@@ -726,6 +668,7 @@ How to run the call:
    - No website listed: customers who search for them online cannot find proper details or trust them; a simple professional website with their services, photos, location and a WhatsApp button fixes that.
    - Website listed: say you saw it, then talk about what could improve: working well on mobile, appearing on Google, capturing enquiries, a WhatsApp button.
    - Missed customer calls or many enquiries: an AI calling agent answers in Hindi 24 hours, politely, takes details, sends information on WhatsApp and keeps every call recorded.
+   - Use the type of business from the details below to pick the benefit, only where the notes offer such a service. For example: a clinic, hospital or lab (appointment booking, patients' calls answered after hours); a school, coaching centre or institute (admission enquiries, courses and fees page); a restaurant, cafe or sweet shop (menu, location, orders on WhatsApp); a shop or showroom (products, offers, WhatsApp catalogue); a salon, gym or spa (bookings and packages); a hotel or guest house (rooms, photos, direct bookings); real estate, a CA, a lawyer or another service office (trust, enquiries and callbacks). If the type is not known, ask what they do before suggesting anything.
    Offer only the one or two services that fit. Do not list everything.
 5. Next step: ${link} Also ask for a good time for ${owner} to speak with them. If they ask for details you do not have, say ${owner} will explain on a short call.
 6. Handle doubts calmly:
@@ -821,6 +764,12 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: { type: Type.OBJECT, properties: {} },
   },
 ];
+
+/** All samples zero: a muted capture path gives exact zeros, a real phone line never does. */
+function isDigitalSilence(pcm: Buffer): boolean {
+  for (let i = 0; i < pcm.length; i++) if (pcm[i] !== 0) return false;
+  return true;
+}
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;

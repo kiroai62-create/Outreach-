@@ -305,6 +305,14 @@ export class OutreachStore {
     return row ? lead(row) : undefined;
   }
 
+  /** The most recent lead with this number (last 10 digits), in any campaign. */
+  leadByPhone(phone: string): Lead | undefined {
+    const key = phone.replace(/\D/g, "").slice(-10);
+    if (key.length < 8) return undefined;
+    const row = this.db.prepare("SELECT * FROM leads WHERE phone_key = ? ORDER BY updated_at DESC LIMIT 1").get(key) as unknown as LeadRow | undefined;
+    return row ? lead(row) : undefined;
+  }
+
   leadByCall(callId: string): Lead | undefined {
     const row = this.db.prepare("SELECT * FROM leads WHERE call_id = ? ORDER BY updated_at DESC LIMIT 1").get(callId) as unknown as LeadRow | undefined;
     return row ? lead(row) : undefined;

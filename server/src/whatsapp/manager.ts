@@ -83,8 +83,63 @@ export interface WhatsAppManagerOptions {
   /** SaaS gate: may this business use the automation now? */
   entitled?(scope: string): { ok: boolean; message?: string };
   socketFactory?: WaSocketFactory;
+  /** What a campaign knows about this number's business (outreach leads), if anything. */
+  leadBrief?: (scope: string, phone: string) => string | undefined;
+  /** Downloads the file of a media message (tests pass a fake; default: Baileys). */
+  mediaDownloader?: (message: any) => Promise<Buffer | undefined>;
   /** Delay multiplier (tests use 0). */
   delayScale?: number;
+}
+
+/** Media the AI can read: Gemini takes inline files up to about 20 MB; stay well below. */
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
+const READABLE_DOCUMENTS = /^(application\/pdf|text\/plain|text\/csv|image\/(png|jpe?g|webp|heic|heif))$/i;
+
+export interface WaMedia {
+  kind: "photo" | "document" | "voice message" | "video";
+  label: string;
+  mimeType: string;
+  fileName?: string;
+  caption?: string;
+  size?: number;
+}
+
+/** The file a message carries, when the AI can read it (photos, PDFs, voice notes, short videos). */
+export function mediaOf(message: any): WaMedia | undefined {
+  const inner = message?.ephemeralMessage?.message ?? message?.viewOnceMessage?.message ?? message?.viewOnceMessageV2?.message ?? message?.documentWithCaptionMessage?.message ?? message;
+  if (!inner) return undefined;
+  const size = (value: unknown) => {
+    const n = Number(typeof value === "object" && value ? (value as { low?: number }).low : value);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+  const caption = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+  if (inner.imageMessage) {
+    return { kind: "photo", label: "Photo bheji", mimeType: inner.imageMessage.mimetype || "image/jpeg", caption: caption(inner.imageMessage.caption), size: size(inner.imageMessage.fileLength) };
+  }
+  if (inner.audioMessage) {
+    return { kind: "voice message", label: "Voice message bheja", mimeType: (inner.audioMessage.mimetype || "audio/ogg").split(";")[0]!, size: size(inner.audioMessage.fileLength) };
+  }
+  if (inner.videoMessage) {
+    return { kind: "video", label: "Video bheja", mimeType: inner.videoMessage.mimetype || "video/mp4", caption: caption(inner.videoMessage.caption), size: size(inner.videoMessage.fileLength) };
+  }
+  if (inner.documentMessage) {
+    const d = inner.documentMessage;
+    return {
+      kind: "document",
+      label: `Document bheja${d.fileName ? `: ${d.fileName}` : ""}`,
+      mimeType: d.mimetype || "application/octet-stream",
+      fileName: typeof d.fileName === "string" ? d.fileName.slice(0, 120) : undefined,
+      caption: caption(d.caption),
+      size: size(d.fileLength),
+    };
+  }
+  return undefined;
+}
+
+function canRead(media: WaMedia): boolean {
+  if (media.size && media.size > MAX_MEDIA_BYTES) return false;
+  if (media.kind === "document") return READABLE_DOCUMENTS.test(media.mimeType);
+  return true;
 }
 
 interface Session {
@@ -519,7 +574,9 @@ export class WhatsAppManager {
     }
 
     const contact = this.options.store.upsertContact(s.scope, jid, phone, String(m.pushName ?? ""));
-    this.options.store.addMessage(contact, { direction: "in", source: "patient", body: text, waId, at });
+    const recent = Date.now() - Date.parse(at) <= MAX_REPLY_AGE_MS;
+    const body = settings.autoReply && recent ? await this.withMedia(s, m, text) : text;
+    this.options.store.addMessage(contact, { direction: "in", source: "patient", body, waId, at });
     s.stats.received++;
     s.stats.lastMessageAt = new Date().toISOString();
     const lang = detectLang(text);
@@ -538,6 +595,34 @@ export class WhatsAppManager {
     await this.reply(s, fresh, settings);
   }
 
+  /**
+   * A photo, PDF, voice note or video: the AI reads it, so the reply is about what was sent and not
+   * just "you sent a photo". Without a Gemini key, or if reading fails, the plain label stays.
+   */
+  private async withMedia(s: Session, m: any, text: string): Promise<string> {
+    const media = mediaOf(m.message);
+    const router = this.options.router;
+    if (!media || !router || !canRead(media)) return text;
+    const label = media.caption ? `[${media.label}] ${media.caption}` : `[${media.label}]`;
+    try {
+      const data = await (this.options.mediaDownloader ?? ((msg: any) => this.download(msg)))(m);
+      if (!data?.length || data.length > MAX_MEDIA_BYTES) return label;
+      const business = this.options.business(s.scope);
+      const read = await router.describeMedia({ data, mimeType: media.mimeType, kind: media.kind, caption: media.caption, fileName: media.fileName }, { extra: business?.providers, business: business?.name });
+      if (!read) return label;
+      return media.kind === "voice message" ? `${label}\n(Unhone kaha: ${read})` : `${label}\n(Isme hai: ${read})`;
+    } catch (error) {
+      console.warn(`whatsapp ${s.scope}: could not read the ${media.kind}: ${error instanceof Error ? error.message : error}`);
+      return label;
+    }
+  }
+
+  private async download(m: any): Promise<Buffer | undefined> {
+    const lib = await this.lib();
+    const data = await lib.downloadMediaMessage(m, "buffer", {});
+    return Buffer.isBuffer(data) ? data : undefined;
+  }
+
   private async reply(s: Session, contact: WaContact, settings: WaAutomationSettings): Promise<void> {
     const business = this.options.business(s.scope);
     const router = this.options.router;
@@ -549,8 +634,9 @@ export class WhatsAppManager {
       // The business's own providers first (chat models and its Gemini key), then the platform's.
       const extra: ProviderConfig[] = business.providers ?? [];
       const history = historyMessages(this.options.store.messages(contact.id, 40));
+      const lead = contact.phone ? this.options.leadBrief?.(s.scope, contact.phone) : undefined;
       if (!history.length) return;
-      const result = await router.chatText([{ role: "system", content: systemPrompt(business, contact) }, ...history], { extra });
+      const result = await router.chatText([{ role: "system", content: systemPrompt(business, contact, lead) }, ...history], { extra });
       reply = { ...parseReply(result.text), provider: result.provider, tokens: result.tokens };
     } catch (error) {
       console.warn(`whatsapp ${s.scope}: AI reply failed: ${error instanceof Error ? error.message : error}`);

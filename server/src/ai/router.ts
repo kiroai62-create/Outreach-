@@ -272,6 +272,59 @@ export class AiRouter {
     throw last instanceof Error ? last : new Error(String(last));
   }
 
+  /**
+   * Reads a photo, PDF, voice note or short video a customer sent and returns plain text the chat
+   * model can answer from (a description, the text in it, or a transcript). Needs a Gemini key;
+   * resolves to undefined when none is set up or every Gemini key fails.
+   */
+  async describeMedia(
+    media: { data: Buffer; mimeType: string; kind: string; caption?: string; fileName?: string },
+    options: { extra?: ProviderConfig[]; business?: string } = {},
+  ): Promise<string | undefined> {
+    const gemini = this.textProviders(options.extra ?? []).filter((p) => p.type === "gemini");
+    if (!gemini.length) return undefined;
+    const now = Date.now();
+    const ready = gemini.filter((p) => (this.cooldown.get(p.id) ?? 0) <= now);
+    const instruction = [
+      `A customer sent this ${media.kind} on WhatsApp to ${options.business || "a business"}.`,
+      media.fileName ? `File name: ${media.fileName}.` : "",
+      media.caption ? `Their message with it: "${media.caption}".` : "",
+      media.kind === "voice message"
+        ? "Write down exactly what they say, in the language and script they speak (Hindi in Devanagari, Hinglish in Latin letters, English). Nothing else."
+        : "Describe what it shows in a few plain sentences so a support assistant can reply: what it is, the important text, numbers, names or errors in it, and what the customer probably wants. At most 120 words. No markdown.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    for (const p of ready.length ? ready : gemini) {
+      try {
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(p.model)}:generateContent`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-goog-api-key": p.apiKey },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ inlineData: { mimeType: media.mimeType, data: media.data.toString("base64") } }, { text: instruction }] }],
+              generationConfig: { temperature: 0.2, maxOutputTokens: 400 },
+            }),
+            signal: AbortSignal.timeout(30_000),
+          },
+        );
+        if (!response.ok) {
+          const text = await response.text().catch(() => "");
+          throw new ProviderError(`${p.label}: HTTP ${response.status} ${text.slice(0, 200)}`, response.status);
+        }
+        const json = (await response.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+        const text = json.candidates?.[0]?.content?.parts?.map((x) => x.text ?? "").join("").trim();
+        if (!text) throw new ProviderError(`${p.label}: empty reply`);
+        this.succeed(p);
+        return text.slice(0, 1500);
+      } catch (error) {
+        this.fail(p, error);
+      }
+    }
+    return undefined;
+  }
+
   /** Chat-capable providers for text replies (see chatText). */
   textProviders(extra: ProviderConfig[] = []): ProviderConfig[] {
     const own = this.list("llm");
