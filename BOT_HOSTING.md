@@ -150,6 +150,13 @@ wahan likha aata hai:
 - `picked up by: ...`: AI ne call kaise uthayi. `could not pick up on this phone` dikhe to app ko
   phone permission nahi mili: app mein **Start** dobara dabao (permissions phir se milti hain).
 - `call in background audio processing (phone silent)`: sabse achha, pad se koi awaaz nahi aayegi.
+  Poco/Xiaomi/Redmi par ye tareeka call ki awaaz dono taraf band kar deta hai, isliye app 1.2.8 se
+  in phones par AI call hamesha normal call ki tarah chalti hai (`asked to leave background audio
+  processing` dikhe to wo bhi theek hai).
+- `audio stopped; caller speech X s ... AI voice played Y s`: har call ke end mein. X = 0 matlab AI tak
+  caller ki awaaz nahi pahunchi, Y = 0 matlab AI ki awaaz call mein nahi gayi.
+- `the phone has no call any more; stopping its audio`: call khatam hone ke baad helper ne khud audio
+  band kiya (pehle ye atak jaata tha aur tab ka speaker restart tak band rehta tha).
 - `handset silenced by redirect` / `by mute`: phone ne normal tareeka mana kiya, app ne doosre tareeke se
   speaker band kiya.
 - `handset silenced by low`: baaki tareeke is phone par nahi chale. Call ki awaaz sabse kam volume par

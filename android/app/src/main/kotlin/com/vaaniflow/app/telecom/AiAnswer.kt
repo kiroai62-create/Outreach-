@@ -32,13 +32,13 @@ object AiAnswer {
 
     fun answer(context: Context, callId: String, call: Call, service: GatewayInCallService?) {
         val app = context.applicationContext
-        val steps = listOf<Pair<String, () -> Unit>>(
-            "answer into background audio processing" to {
-                // This is the way that picks up on phones that ignore Call.answer() from this app.
-                // Where background audio has no sound, the call is moved to an ordinary call at
-                // once after pick-up (GatewayInCallService.syncCallAudio).
-                service?.enterBackgroundAudioProcessingFor(call) ?: error("call service not bound")
-            },
+        val background = "answer into background audio processing" to {
+            // Picks up on phones that ignore Call.answer() from this app. Where background audio
+            // has no sound, the call is made an ordinary call at once after pick-up
+            // (GatewayInCallService.syncCallAudio).
+            service?.enterBackgroundAudioProcessingFor(call) ?: error("call service not bound")
+        }
+        val ordinary = listOf<Pair<String, () -> Unit>>(
             "Call.answer()" to { call.answer(VideoProfile.STATE_AUDIO_ONLY) },
             "TelecomManager.acceptRingingCall()" to {
                 check(app.checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED) { "ANSWER_PHONE_CALLS not granted" }
@@ -52,6 +52,9 @@ object AiAnswer {
                 }
             },
         )
+        // Where background audio has no sound, an ordinary pick-up first: the call then has its
+        // normal audio path from the first second. Background processing stays the last resort.
+        val steps = if (BackgroundAudio.broken(app)) ordinary + background else listOf(background) + ordinary
         fun run(index: Int) {
             val latest = CallRegistry.get(callId) ?: return
             if (CallRegistry.androidState(latest) != Call.STATE_RINGING) {
