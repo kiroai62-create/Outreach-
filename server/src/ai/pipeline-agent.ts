@@ -316,9 +316,8 @@ export class PipelineCallAgent {
       if (!this.hangupRequested) {
         this.hangupRequested = true;
         const wait = Math.max(0, this.playbackEndsAt - Date.now()) + 800;
-        setTimeout(() => {
-          if (!this.closed) this.options.onHangup();
-        }, wait);
+        // Even if this agent is closed meanwhile: the call must not stay open with nobody on it.
+        setTimeout(() => this.options.onHangup(), wait);
       }
       return "Ending the call.";
     }

@@ -82,6 +82,10 @@ const FRAME_BYTES = 640; // 20 ms at 16 kHz mono s16le
 const MAX_RESUMES = 4;
 /** Quiet line: ask if they can hear after this long, end politely after MAX_NUDGES tries. */
 const QUIET_NUDGE_MS = 9_000;
+/** A caller who only says goodbye back does not stop the hang-up. */
+const GOODBYE_WORDS = /\b(bye|alvida|dhanyavaad|dhanyawad|thank|thanks|shukriya|ok|okay|theek|achha)\b|धन्यवाद|शुक्रिया|बाय|अलविदा|ठीक|ओके|थैंक|अच्छा/i;
+/** After the goodbye has played, the line stays open this long before the hang-up. */
+const HANGUP_GRACE_MS = 2_000;
 const MAX_NUDGES = 3;
 
 export class GeminiCallAgent {
@@ -106,6 +110,9 @@ export class GeminiCallAgent {
   private greeted = false;
   private closed = false;
   private hangupRequested = false;
+  /** The hang-up after end_call, and how often the caller kept talking and it was called off. */
+  private hangupTimer?: NodeJS.Timeout;
+  private hangupsCancelled = 0;
   private playbackEndsAt = 0;
   private readonly resampler = new Resampler(24000, PHONE_RATE);
   private outgoing = Buffer.alloc(0);
@@ -157,6 +164,8 @@ export class GeminiCallAgent {
 
   stop(): void {
     if (this.closed) return;
+    // A goodbye already spoken still hangs up, whatever stops this agent.
+    if (this.hangupRequested) this.hangupNow();
     this.closed = true;
     if (this.status !== "error") this.status = "ended";
     clearInterval(this.quietTimer);
@@ -223,8 +232,12 @@ export class GeminiCallAgent {
         onclose: (event) => {
           if (gen !== this.sessionGen || this.closed) return;
           const { code, reason } = (event ?? {}) as { code?: number; reason?: string };
-          // The AI said goodbye and ended the call: nothing to do.
-          if (this.hangupRequested) return this.stop();
+          // The AI said goodbye and ended the call: hang up now (the timer would skip a closed
+          // agent, and the call used to stay open with nobody on it).
+          if (this.hangupRequested) {
+            this.hangupNow();
+            return this.stop();
+          }
           // Closed before the setup finished: this model may not take the extra options. Try once without.
           if (!this.setupDone && !this.plainConfig && !this.greeted) {
             console.warn(`agent ${this.options.callId}: Live closed during setup (${code ?? "?"} ${reason ?? ""}); retrying with a plain config`);
@@ -402,6 +415,7 @@ export class GeminiCallAgent {
         this.lastCallerAt = Date.now();
         this.nudges = 0;
         this.appendTranscript("caller", content.inputTranscription.text);
+        this.callerSpokeAfterGoodbye(content.inputTranscription.text);
       }
     }
     for (const call of message.toolCall?.functionCalls ?? []) {
@@ -497,11 +511,42 @@ export class GeminiCallAgent {
     this.media?.sendControl({ type: "clear" });
   }
 
+  /**
+   * Hangs up once the goodbye has played, plus a short moment in which a caller who still has
+   * something to say can stop it ([callerSpokeAfterGoodbye]). Runs even if the Live connection
+   * closes meanwhile: the call must not stay open with nobody on it.
+   */
   private hangupAfterSpeech(): void {
-    const wait = Math.max(0, this.playbackEndsAt - Date.now()) + 800;
-    setTimeout(() => {
-      if (!this.closed) this.options.onHangup();
-    }, wait);
+    clearTimeout(this.hangupTimer);
+    const wait = Math.max(0, this.playbackEndsAt - Date.now()) + HANGUP_GRACE_MS;
+    this.hangupTimer = setTimeout(() => this.hangupNow(), wait);
+    this.hangupTimer.unref?.();
+  }
+
+  private hangupNow(): void {
+    if (!this.hangupTimer) return;
+    clearTimeout(this.hangupTimer);
+    this.hangupTimer = undefined;
+    this.options.onHangup();
+  }
+
+  /**
+   * The AI said goodbye, but the caller asks something before the line is cut ("Arun kaun
+   * hai?"): call the hang-up off and let the AI answer. Twice per call at most, so a caller who
+   * only says "bye" back cannot keep the call open.
+   */
+  private callerSpokeAfterGoodbye(text: string): void {
+    if (!this.hangupRequested || !this.hangupTimer || this.closed) return;
+    const letters = text.replace(/[\s.,!?।]/g, "").length;
+    // "Bye", "Dhanyavaad ji", "Theek hai": a goodbye back. A longer sentence is a real question.
+    if (letters < 4 || (letters < 20 && GOODBYE_WORDS.test(text))) return;
+    if (this.hangupsCancelled >= 2) return;
+    this.hangupsCancelled++;
+    clearTimeout(this.hangupTimer);
+    this.hangupTimer = undefined;
+    this.hangupRequested = false;
+    console.log(`agent ${this.options.callId}: caller kept talking after the goodbye; staying on the call`);
+    this.cue("[The caller is still talking after your goodbye. Do not end the call. Listen and answer what they asked, then ask if there is anything else. End the call only when they say goodbye or clearly have nothing more.]");
   }
 
   private appendTranscript(role: TranscriptLine["role"], text: string): void {
@@ -608,7 +653,7 @@ How to handle the call:
 2. Answer questions about ${business} from the notes below. Keep each answer short; offer more detail only if they ask.
 3. If something is not in the notes (an exact price, whether a particular doctor is in today, test results), do not guess. Say the staff will confirm, and take a message with take_message.
 ${booking}
-5. Before ending, ask once if there is anything else. Then say a short, warm goodbye and call end_call.
+5. Before ending, ask once if there is anything else and wait for the answer. Never end the call right after answering a question. Only when the caller says goodbye or clearly has nothing more, say a short, warm goodbye and call end_call.
 
 Every caller is a possible customer; never let one go without their details:
 - By the end of the call you should know their name, what they need, and a number for WhatsApp or a call back (the number they are calling from is fine if they agree). If they ask about a service, also learn what kind of business they have (shop, clinic, school, restaurant...) and its name, and any budget or deadline they mention.
@@ -776,7 +821,7 @@ const TOOLS: FunctionDeclaration[] = [
   },
   {
     name: "end_call",
-    description: "Hang up after you have said goodbye.",
+    description: "Hang up after you have said goodbye. Only when the caller has said goodbye or clearly has nothing more to ask; never right after answering a question.",
     parameters: { type: Type.OBJECT, properties: {} },
   },
 ];

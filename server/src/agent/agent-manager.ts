@@ -398,6 +398,8 @@ export class AgentManager {
     const current = this.agents.get(call.id);
     // A finished or failed agent may be replaced (e.g. handed back to the assistant again).
     if (current && current.status !== "ended" && current.status !== "error") return;
+    // Started again on a call that is still active: carry on the same conversation.
+    if (!history && current?.transcript.length) history = [...current.transcript];
     if (this.givingUp.has(call.id)) return;
     if (!this.checkEntitled(call)) {
       void this.giveUp(call, this.entitlementMessage(call));
