@@ -34,6 +34,7 @@ object AiAnswer {
         val app = context.applicationContext
         val steps = listOf<Pair<String, () -> Unit>>(
             "answer into background audio processing" to {
+                check(!BackgroundAudio.broken(app)) { "background audio has no sound on this phone" }
                 service?.enterBackgroundAudioProcessingFor(call) ?: error("call service not bound")
             },
             "Call.answer()" to { call.answer(VideoProfile.STATE_AUDIO_ONLY) },

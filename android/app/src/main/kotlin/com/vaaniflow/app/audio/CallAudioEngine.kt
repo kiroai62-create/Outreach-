@@ -79,6 +79,19 @@ class CallAudioEngine(private val context: Context?) {
     /** Not synchronized: a ping must answer at once, even while a call starts or stops. */
     fun activeCallId(): String? = session?.target?.callId
 
+    /**
+     * How the current call's audio is doing, for the app: has the caller been heard at all since the
+     * audio started? A call path the phone does not really connect gives exact digital silence.
+     */
+    fun report(): org.json.JSONObject? {
+        val s = session ?: return null
+        return org.json.JSONObject()
+            .put("callId", s.target.callId)
+            .put("audioMs", SystemClock.elapsedRealtime() - s.startedAt)
+            .put("callerHeard", s.callerHeard)
+            .put("foreground", s.isForeground)
+    }
+
     private inner class Session(val target: Target) : WebSocketListener() {
         private val recordLock = Any()
         private val trackLock = Any()
@@ -87,6 +100,12 @@ class CallAudioEngine(private val context: Context?) {
         private val playbackQueue = LinkedBlockingQueue<ByteArray>()
 
         @Volatile private var running = true
+        /** When capture and playback started, and whether any sound came from the caller since. */
+        @Volatile var startedAt = SystemClock.elapsedRealtime()
+            private set
+        @Volatile var callerHeard = false
+            private set
+        val isForeground: Boolean get() = foreground
         @Volatile private var socket: WebSocket? = null
         @Volatile private var foreground = target.foreground
         @Volatile private var rebuildRecord = false
@@ -119,6 +138,7 @@ class CallAudioEngine(private val context: Context?) {
         fun start() {
             record.startRecording()
             track.play()
+            startedAt = SystemClock.elapsedRealtime()
             Log.i(TAG, "audio started for ${target.callId} (foreground=$foreground); playback routed to type=${track.routedDevice?.type}")
             HelperLog.note("call ${target.callId.takeLast(6)}: audio started (${if (foreground) "ordinary call" else "background processing"}, AI voice to device type ${track.routedDevice?.type})")
             threads += thread("capture", ::captureLoop)
@@ -132,6 +152,9 @@ class CallAudioEngine(private val context: Context?) {
         fun setForeground(value: Boolean) {
             if (value == foreground) return
             foreground = value
+            // The new route is judged on its own: the app checks again whether the caller is heard.
+            startedAt = SystemClock.elapsedRealtime()
+            callerHeard = false
             Log.i(TAG, "${target.callId}: call is now ${if (value) "an ordinary call" else "in background processing"}; rebuilding audio")
             HelperLog.note("call is now ${if (value) "an ordinary call" else "in background processing"}")
             applyMode()
@@ -241,6 +264,7 @@ class CallAudioEngine(private val context: Context?) {
                 if (silencer.needsGain) gain.apply(frame, read) else gain.reset()
                 if (hasSound(frame)) {
                     lastSoundAt = now
+                    callerHeard = true
                     if (silencer.engaged == null) heardBefore = true
                 }
                 socket?.send(frame.toByteString(0, read))

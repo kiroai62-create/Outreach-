@@ -25,6 +25,11 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass
 class GatewayInCallService : InCallService() {
     companion object {
         private const val TAG = "GatewayInCallService"
+        /** Background processing that delivers only digital silence this long is not working. */
+        private const val SILENT_LIMIT_MS = 4_000L
+        private const val CHECK_EVERY_MS = 1_000L
+        /** Gives the helper up to about 30 s to start the call's audio. */
+        private const val MAX_CHECKS = 30
         @Volatile var instance: GatewayInCallService? = null
             private set
     }
@@ -97,6 +102,9 @@ class GatewayInCallService : InCallService() {
     }
 
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    /** Talks to the audio helper (a blocking local socket) off the main thread. */
+    private val checker = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "call-audio-check") }
+    private val watched: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
 
     /** If the AI hasn't picked up a few seconds after it should have, leave the call to the owner. */
     private fun scheduleFallback(callId: String, wire: String) {
@@ -154,6 +162,13 @@ class GatewayInCallService : InCallService() {
         if (!CallRegistry.isAiOwned(callId)) return
         when (state) {
             Call.STATE_ACTIVE -> {
+                if (BackgroundAudio.broken(this)) {
+                    // Background processing leaves this phone's call without audio: ordinary call.
+                    CallDiagnostics.note(callId, "call active; ordinary call (background audio has no sound on this phone)")
+                    quietRoute(callId)
+                    CallAudioBridge.onCallActive(callId, foreground = true)
+                    return
+                }
                 val routed = runCatching { enterBackgroundAudioProcessing(call) }
                     .onFailure { Log.w(TAG, "background audio processing refused for $callId", it) }
                     .isSuccess
@@ -182,7 +197,60 @@ class GatewayInCallService : InCallService() {
             Call.STATE_AUDIO_PROCESSING -> {
                 CallDiagnostics.note(callId, "call in background audio processing (phone silent)")
                 CallAudioBridge.onCallActive(callId, foreground = false)
+                watchBackgroundAudio(callId)
             }
+        }
+    }
+
+    /**
+     * In background processing, checks with the helper that the caller is really heard. Exact
+     * digital silence for [SILENT_LIMIT_MS] after the audio started means this phone gives the
+     * call no audio path in that state: the call goes back to an ordinary call at once, and later
+     * AI calls on this phone skip background processing ([BackgroundAudio]).
+     */
+    private fun watchBackgroundAudio(callId: String) {
+        if (watched.add(callId)) scheduleAudioCheck(callId, 0)
+    }
+
+    private fun scheduleAudioCheck(callId: String, tries: Int) {
+        if (tries >= MAX_CHECKS) {
+            watched.remove(callId)
+            return
+        }
+        main.postDelayed({ checker.execute { checkBackgroundAudio(callId, tries + 1) } }, CHECK_EVERY_MS)
+    }
+
+    /** Runs on [checker]. */
+    private fun checkBackgroundAudio(callId: String, tries: Int) {
+        val call = CallRegistry.get(callId)
+        if (call == null || !CallRegistry.isAiOwned(callId) || CallRegistry.androidState(call) != Call.STATE_AUDIO_PROCESSING) {
+            watched.remove(callId)
+            return
+        }
+        val audio = com.vaaniflow.app.shell.ShellClient(this).ping()?.optJSONObject("audio")
+        // The helper is still starting this call's audio: look again shortly.
+        if (audio == null || audio.optString("callId") != callId || audio.optBoolean("foreground")) {
+            scheduleAudioCheck(callId, tries)
+            return
+        }
+        if (audio.optBoolean("callerHeard")) {
+            CallDiagnostics.note(callId, "caller heard in background audio processing")
+            watched.remove(callId)
+            return
+        }
+        if (audio.optLong("audioMs") < SILENT_LIMIT_MS) {
+            scheduleAudioCheck(callId, tries)
+            return
+        }
+        watched.remove(callId)
+        BackgroundAudio.markBroken(this)
+        CallDiagnostics.note(callId, "background audio processing gave only silence for ${SILENT_LIMIT_MS / 1000} s; switching to an ordinary call")
+        main.post {
+            val latest = CallRegistry.get(callId) ?: return@post
+            if (CallRegistry.androidState(latest) != Call.STATE_AUDIO_PROCESSING) return@post
+            // The call becomes ACTIVE; syncCallAudio then streams it as an ordinary call.
+            runCatching { exitBackgroundAudioProcessing(latest) }
+                .onFailure { CallDiagnostics.note(callId, "could not leave background audio processing: ${it.message ?: it}") }
         }
     }
 

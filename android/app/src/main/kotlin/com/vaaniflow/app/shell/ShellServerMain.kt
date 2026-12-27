@@ -136,6 +136,7 @@ object ShellServerMain {
             "ping" -> ok.put("uid", Process.myUid()).put("version", version).put("callId", engine?.activeCallId())
                 .put("engine", engine != null)
                 .put("events", org.json.JSONArray(com.vaaniflow.app.audio.HelperLog.recent()))
+                .put("audio", engine?.report())
             "callkey" -> {
                 val code = Runtime.getRuntime().exec(arrayOf("input", "keyevent", "KEYCODE_CALL")).waitFor()
                 com.vaaniflow.app.audio.HelperLog.note("pressed the call key (exit $code)")

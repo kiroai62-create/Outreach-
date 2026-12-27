@@ -258,6 +258,7 @@ export class AgentManager {
     const agent = this.agents.get(callId);
     agent?.stop();
     if (agent) this.saveTranscript(callId, agent.transcript);
+    if (agent) this.keepLead(callId, agent);
     this.agents.delete(callId);
     this.engines.delete(callId);
     this.attempts.delete(callId);
@@ -610,6 +611,32 @@ export class AgentManager {
       whatsappCountryCode: this.options.config.get("whatsappCountryCode") || "91",
       whatsappTemplate: this.options.config.get("whatsappMessage")?.trim() || DEFAULT_WHATSAPP_MESSAGE,
     };
+  }
+
+  /**
+   * The caller spoke but the call ended before the AI saved their details (they hung up, the line
+   * dropped): keep what they said as a message, so no caller is lost. Campaign calls have their
+   * own record on the lead.
+   */
+  private keepLead(callId: string, agent: CallAgent): void {
+    if (agent.message || this.getMessage(callId) || this.options.outreach?.leadForCall(callId)) return;
+    const said = agent.transcript
+      .filter((line) => line.role === "caller")
+      .map((line) => line.text.trim())
+      .filter(Boolean)
+      .join(" ");
+    if (!said) return;
+    const call = this.options.state.getCall(callId);
+    if (!call) return;
+    const profile = this.profileFor(call);
+    this.saveMessage({
+      callId,
+      remoteNumber: call.remoteNumber,
+      reason: `Call ended before the AI saved the details. The caller said: ${said.slice(0, 500)}`,
+      urgency: "normal",
+      ...(profile.mode === "receptionist" ? { business: profile.businessName || profile.ownerName } : {}),
+      takenAt: new Date().toISOString(),
+    });
   }
 
   private saveMessage(message: AgentMessage): void {
