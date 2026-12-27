@@ -10,10 +10,11 @@ import java.util.concurrent.TimeUnit
 
 class OkHttpGatewayTransport(
     private val config: GatewayConfig,
-    // The server already pings every 45 s; our own ping only catches a dead socket, so it can be
-    // rare. Every ping wakes the mobile radio, which is the biggest background battery cost.
+    // Our own ping finds a socket that died silently (a long idle on Wi-Fi, a proxy dropping it).
+    // At 120 s a call ringing on a dead socket went unnoticed for minutes; events are also
+    // acknowledged by the server now (GatewayRuntime), which finds it within seconds.
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(120, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .build(),
 ) : GatewayTransport {
     @Volatile

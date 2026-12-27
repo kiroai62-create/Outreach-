@@ -28,9 +28,26 @@ object GatewayRuntime {
     private const val MAX_QUEUED_EVENTS = 100
     // Health also goes out on connect and on every network change, so a slow timer is enough.
     private const val HEALTH_INTERVAL_SECONDS = 300L
+    /**
+     * The server acknowledges every event within a fraction of a second. An event still without
+     * an acknowledgement after this long means the socket is dead even though it looks open
+     * (after a long idle the network or a proxy drops it silently): reconnect and send it again.
+     */
+    private const val ACK_TIMEOUT_MS = 3_000L
+    private const val ACK_CHECK_MS = 1_000L
+    /** Events this old are not sent again (the call is long over). */
+    private const val RESEND_LIMIT_MS = 10 * 60_000L
+    private const val MAX_SENDS = 3
+    private const val PREFS = "gateway_runtime"
+    private const val KEY_ACKS = "server_acks_events"
 
     private val lock = Any()
     private val pendingEvents = ArrayDeque<String>()
+    /** Sent but not yet acknowledged by the server, oldest first: event id -> (event, first sent at, last sent at). */
+    private val unacked = LinkedHashMap<String, Unacked>()
+    private class Unacked(val encoded: String, val createdAt: Long, var sentAt: Long, var sends: Int = 1)
+    /** This server acknowledges events (all current servers do); only then is a missing ack a dead socket. */
+    @Volatile private var serverAcks = false
     private val reconnectHandler = Handler(Looper.getMainLooper())
 
     private var appContext: Context? = null
@@ -51,9 +68,39 @@ object GatewayRuntime {
             configStore = GatewayConfigStore(context.applicationContext)
             controller = CallCommandController(context.applicationContext)
         }
+        serverAcks = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ACKS, false)
         connectFromStoredConfig()
         watchNetwork(context.applicationContext)
         healthWorker.scheduleWithFixedDelay(::sendHealth, HEALTH_INTERVAL_SECONDS, HEALTH_INTERVAL_SECONDS, TimeUnit.SECONDS)
+        healthWorker.scheduleWithFixedDelay(::checkAcks, ACK_CHECK_MS, ACK_CHECK_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** An event the server has not acknowledged in time: the socket is dead; reconnect, which sends it again. */
+    private fun checkAcks() {
+        val stale = synchronized(lock) {
+            val now = System.currentTimeMillis()
+            // An event the server keeps not acknowledging (it rejects it) must not reconnect forever.
+            unacked.values.removeAll { now - it.createdAt > RESEND_LIMIT_MS || (it.sends >= MAX_SENDS && now - it.sentAt > ACK_TIMEOUT_MS) }
+            serverAcks && connected && unacked.values.any { now - it.sentAt > ACK_TIMEOUT_MS }
+        }
+        if (!stale) return
+        android.util.Log.w("GatewayRuntime", "server did not acknowledge an event in ${ACK_TIMEOUT_MS / 1000} s; reconnecting")
+        reconnectHandler.post { reconnectNow(force = true) }
+    }
+
+    /** The server's reply to an event: {"type":"event.ack","eventId"} or an error naming the event. */
+    private fun onAck(text: String): Boolean {
+        if (!text.contains("eventId")) return false
+        val json = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return false
+        val type = json.optString("type")
+        if (type != "event.ack" && type != "error") return false
+        val id = json.optString("eventId").takeIf { it.isNotEmpty() } ?: return type == "event.ack"
+        synchronized(lock) { unacked.remove(id) }
+        if (type == "event.ack" && !serverAcks) {
+            serverAcks = true
+            synchronized(lock) { appContext }?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit()?.putBoolean(KEY_ACKS, true)?.apply()
+        }
+        return true
     }
 
     /** Sends a health report now (off the calling thread). */
@@ -190,6 +237,7 @@ object GatewayRuntime {
                 }
 
                 override fun onMessage(text: String) {
+                    if (onAck(text)) return
                     when (val parsed = GatewayCommandParser.parse(text)) {
                         is CommandParseResult.Success -> execute(parsed.command)
                         is CommandParseResult.Error -> Unit
@@ -238,9 +286,10 @@ object GatewayRuntime {
     }
 
     private fun emit(callId: String, event: String, payload: Map<String, String>) {
+        val eventId = "evt_${UUID.randomUUID()}"
         val encoded = GatewayProtocol.encodeEvent(
             GatewayEvent(
-                eventId = "evt_${UUID.randomUUID()}",
+                eventId = eventId,
                 callId = callId,
                 event = event,
                 timestamp = Instant.now().toString(),
@@ -249,22 +298,46 @@ object GatewayRuntime {
         )
 
         synchronized(lock) {
-            if (connected && transport?.send(encoded) == true) return
+            val now = System.currentTimeMillis()
+            if (connected && transport?.send(encoded) == true) {
+                track(eventId, encoded, now)
+                return
+            }
             while (pendingEvents.size >= MAX_QUEUED_EVENTS) pendingEvents.removeFirst()
             pendingEvents.addLast(encoded)
         }
     }
 
+    /** Caller holds [lock]. */
+    private fun track(eventId: String, encoded: String, now: Long) {
+        while (unacked.size >= MAX_QUEUED_EVENTS) unacked.remove(unacked.keys.first())
+        unacked[eventId] = Unacked(encoded, now, now)
+    }
+
+    /**
+     * On a new connection: first the events sent on the old one that the server never
+     * acknowledged (the server ignores any it already has), then the ones queued while offline.
+     */
     private fun flushPendingEvents() {
         synchronized(lock) {
             val activeTransport = transport ?: return
+            val now = System.currentTimeMillis()
+            for (entry in unacked.values) {
+                if (!activeTransport.send(entry.encoded)) return
+                entry.sentAt = now
+                entry.sends++
+            }
             while (pendingEvents.isNotEmpty()) {
                 val next = pendingEvents.first()
                 if (!activeTransport.send(next)) return
                 pendingEvents.removeFirst()
+                eventIdOf(next)?.let { track(it, next, now) }
             }
         }
     }
+
+    private fun eventIdOf(encoded: String): String? =
+        runCatching { org.json.JSONObject(encoded).optString("eventId").takeIf { it.isNotEmpty() } }.getOrNull()
 
     private fun scheduleReconnect() {
         val delay = synchronized(lock) {
