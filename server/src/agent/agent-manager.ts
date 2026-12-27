@@ -258,7 +258,14 @@ export class AgentManager {
     const agent = this.agents.get(callId);
     agent?.stop();
     if (agent) this.saveTranscript(callId, agent.transcript);
-    if (agent) this.keepLead(callId, agent);
+    if (agent) {
+      // Saving a message must never stop the rest of the clean-up.
+      try {
+        this.keepLead(callId, agent);
+      } catch (error) {
+        console.warn(`call ${callId}: could not keep the caller's details: ${error instanceof Error ? error.message : error}`);
+      }
+    }
     this.agents.delete(callId);
     this.engines.delete(callId);
     this.attempts.delete(callId);

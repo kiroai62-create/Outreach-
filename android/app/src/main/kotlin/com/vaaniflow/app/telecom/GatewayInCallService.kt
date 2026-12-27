@@ -195,6 +195,23 @@ class GatewayInCallService : InCallService() {
                 }, 800)
             }
             Call.STATE_AUDIO_PROCESSING -> {
+                if (BackgroundAudio.broken(this)) {
+                    // Picked up into background processing (the only pick-up that works on some
+                    // phones), but it has no sound here: make it an ordinary call right away.
+                    CallDiagnostics.note(callId, "picked up; background audio has no sound on this phone, making it an ordinary call")
+                    // Not from inside Telecom's state callback.
+                    main.post {
+                        val latest = CallRegistry.get(callId) ?: return@post
+                        if (CallRegistry.androidState(latest) != Call.STATE_AUDIO_PROCESSING) return@post
+                        runCatching { exitBackgroundAudioProcessing(latest) }
+                            .onFailure {
+                                CallDiagnostics.note(callId, "could not leave background audio processing: ${it.message ?: it}")
+                                // Stay in it rather than leave the call without any audio.
+                                CallAudioBridge.onCallActive(callId, foreground = false)
+                            }
+                    }
+                    return
+                }
                 CallDiagnostics.note(callId, "call in background audio processing (phone silent)")
                 CallAudioBridge.onCallActive(callId, foreground = false)
                 watchBackgroundAudio(callId)

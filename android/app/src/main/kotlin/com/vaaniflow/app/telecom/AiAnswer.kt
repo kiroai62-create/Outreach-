@@ -34,7 +34,9 @@ object AiAnswer {
         val app = context.applicationContext
         val steps = listOf<Pair<String, () -> Unit>>(
             "answer into background audio processing" to {
-                check(!BackgroundAudio.broken(app)) { "background audio has no sound on this phone" }
+                // This is the way that picks up on phones that ignore Call.answer() from this app.
+                // Where background audio has no sound, the call is moved to an ordinary call at
+                // once after pick-up (GatewayInCallService.syncCallAudio).
                 service?.enterBackgroundAudioProcessingFor(call) ?: error("call service not bound")
             },
             "Call.answer()" to { call.answer(VideoProfile.STATE_AUDIO_ONLY) },
