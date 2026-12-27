@@ -13,8 +13,7 @@ import java.io.File
  * phones (Xiaomi/Poco HyperOS among them) ignore that request; the call stays a normal call and
  * the phone's earpiece or loudspeaker plays the caller. Three ways to silence it, tried in order:
  *
- *  1. REDIRECT: the audio mode Android uses to hand call audio to an app (MODE_CALL_REDIRECT,
- *     Android 13+). Nothing plays on the phone. Telecom may take the mode back; then it failed.
+ *  1. REDIRECT (MODE_CALL_REDIRECT): no longer used, see [usable].
  *  2. MUTE: voice-call volume at zero. On some phones capture is taken after the volume, so the
  *     AI would not hear the caller either; then it failed.
  *  3. LOW: voice-call volume at its lowest step. The phone is nearly silent; the engine makes the
@@ -104,10 +103,11 @@ class HandsetSilencer(context: Context?) {
 
     /** The AI stopped hearing the caller after silencing: undo this way and never use it here again. */
     @Synchronized
-    fun failed(): Way? {
+    fun failed(definite: Boolean = false): Way? {
         val way = engaged ?: return null
-        // A caller who simply stays quiet looks the same, so a way is dropped only after failing on two calls.
-        val strikes = failures(way) + 1
+        // A caller who simply stays quiet looks the same, so a way is dropped only after failing on
+        // two calls, unless the failure is certain (capture turned to exact digital silence).
+        val strikes = if (definite) MAX_FAILURES else failures(way) + 1
         HelperLog.note("caller not heard after silencing by ${way.name.lowercase()}; undoing it (failure $strikes of $MAX_FAILURES)")
         runCatching { failedFile(way).writeText(strikes.toString()) }
         if (preferred() == way) runCatching { PREFERRED.delete() }
@@ -127,7 +127,11 @@ class HandsetSilencer(context: Context?) {
     }
 
     private fun usable(way: Way): Boolean = failures(way) < MAX_FAILURES && when (way) {
-        Way.REDIRECT -> Build.VERSION.SDK_INT >= 33
+        // Not used any more: in MODE_CALL_REDIRECT the caller is still captured, but the AI's voice
+        // from an ordinary AudioTrack no longer reaches the call (seen on a Poco Pad, 28 Dec:
+        // the AI heard every word, the caller heard nothing after the greeting). The track keeps
+        // moving, so the engine cannot notice; only the volume ways fail in a way it detects.
+        Way.REDIRECT -> false
         Way.MUTE -> true
         Way.LOW -> true
     }
@@ -171,7 +175,7 @@ class HandsetSilencer(context: Context?) {
 
         /** The way that worked on this phone before, if any. */
         fun preferred(): Way? = runCatching { Way.valueOf(PREFERRED.readText().trim()) }.getOrNull()
-            ?.takeIf { failures(it) == 0 }
+            ?.takeIf { it != Way.REDIRECT && failures(it) == 0 }
 
         private fun lowest(am: AudioManager): Int =
             maxOf(1, runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(1))

@@ -130,6 +130,8 @@ class CallAudioEngine(private val context: Context?) {
         /** The caller was heard before silencing: capture itself works on this call. */
         @Volatile private var heardBefore = false
         @Volatile private var lastSoundAt = 0L
+        /** Last frame with any non-zero sample: a muted capture path gives exact zeros. */
+        @Volatile private var lastNonZeroAt = SystemClock.elapsedRealtime()
         /** Time with no sound from the caller while the AI was not speaking, since silencing. */
         private var quietIdleMs = 0L
         private var heardWhileSilenced = 0L
@@ -282,6 +284,7 @@ class CallAudioEngine(private val context: Context?) {
                 // deliver faint non-zero noise, which must not count as "the caller is heard".
                 val peak = peakOf(frame, read)
                 if (peak > maxPeak) maxPeak = peak
+                if (peak > 0) lastNonZeroAt = now
                 if (peak >= SPEECH_PEAK) {
                     lastSoundAt = now
                     speechFramesTotal++
@@ -460,9 +463,25 @@ class CallAudioEngine(private val context: Context?) {
                 } else headStuckSince = 0L
                 lastHead = head
 
+                if (callerCantHear) {
+                    callerCantHear = false
+                    onCallerCantHear(now)
+                }
                 if (foreground) checkSilencing(now)
                 checkCallStillThere(now)
             }
+        }
+
+        @Volatile private var callerCantHear = false
+
+        /**
+         * The caller says they cannot hear the AI. If the handset is silenced, that way is the
+         * likely cause: undo it (it counts as a failure). Either way the playback is built again.
+         */
+        private fun onCallerCantHear(now: Long) {
+            val way = silencer.engaged
+            HelperLog.note("the caller says they cannot hear the AI (silenced by ${way?.name?.lowercase() ?: "nothing"}); ${if (way != null) "undoing it" else "rebuilding playback"}")
+            if (way != null) giveUpWay(now) else requestTrackRebuild()
         }
 
         private var idleSince = 0L
@@ -513,6 +532,16 @@ class CallAudioEngine(private val context: Context?) {
             }
             if (now - silencedAt < SILENCE_SETTLE_MS) return
 
+            // 0. Muting made the capture exact digital silence: this phone takes the caller after
+            //    the call volume, so the AI is deaf. Certain at once; don't wait for the quiet limit.
+            if (silencer.engaged != HandsetSilencer.Way.LOW &&
+                now - maxOf(lastNonZeroAt, silencedAt + SILENCE_SETTLE_MS) > ZEROS_FAIL_MS
+            ) {
+                HelperLog.note("capture is exact silence after silencing; undoing it")
+                giveUpWay(now, definite = true)
+                return
+            }
+
             // 1. The AI's voice must keep playing. Audio arrives from the server but the track does
             //    not move: the silencing cut the AI off from the call. (Checked from the track
             //    itself; audio waiting in the queue does not count as "the AI is speaking".)
@@ -546,8 +575,8 @@ class CallAudioEngine(private val context: Context?) {
         }
 
         /** Undo the current way (it broke something), and try the next one this phone has. */
-        private fun giveUpWay(now: Long) {
-            val way = silencer.failed() ?: return
+        private fun giveUpWay(now: Long, definite: Boolean = false) {
+            val way = silencer.failed(definite) ?: return
             failedWays += way
             silencedAt = 0
             verified = false
@@ -572,6 +601,10 @@ class CallAudioEngine(private val context: Context?) {
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (MediaStream.isCallerCantHearMessage(text)) {
+                callerCantHear = true
+                return
+            }
             if (!MediaStream.isClearMessage(text)) return
             playbackQueue.clear()
             clearRequested = true
@@ -678,6 +711,8 @@ class CallAudioEngine(private val context: Context?) {
         const val SILENCE_SETTLE_MS = 1_500L
         /** The caller not heard for this long (AI not speaking) means silencing broke capture. */
         const val NOT_HEARD_MS = 6_000L
+        /** Exact digital silence this long after silencing settled: the way deafened the AI. */
+        const val ZEROS_FAIL_MS = 1_500L
         const val NOT_HEARD_UNPROVEN_MS = 10_000L
         /** Heard for this long, and the AI's voice played this long, while silenced: the way works. */
         const val HEARD_OK_MS = 3_000L

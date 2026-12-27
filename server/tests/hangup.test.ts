@@ -48,3 +48,15 @@ describe("hang-up after the goodbye", () => {
     }
   });
 });
+
+describe("caller cannot hear the AI", () => {
+  const line = (role: "caller" | "agent", text: string) => ({ role, text, at: "" });
+  it("spots complaints and repeated hellos, not a normal talk", async () => {
+    const { callerCannotHear } = await import("../src/agent/gemini-call-agent.js");
+    expect(callerCannotHear([line("caller", "Tumhari awaaz nahi aa rahi hai. Hello.")])).toBe(true);
+    expect(callerCannotHear([line("caller", "आपकी आवाज़ नहीं आ रही है")])).toBe(true);
+    expect(callerCannotHear([line("caller", "Hello."), line("agent", "Ji?"), line("caller", "Hallo.")])).toBe(true);
+    expect(callerCannotHear([line("caller", "Hello."), line("agent", "Namaste"), line("caller", "मुझे एक ऐप बनवानी है।")])).toBe(false);
+    expect(callerCannotHear([line("caller", "Hello.")])).toBe(false);
+  });
+});

@@ -113,6 +113,7 @@ export class GeminiCallAgent {
   /** The hang-up after end_call, and how often the caller kept talking and it was called off. */
   private hangupTimer?: NodeJS.Timeout;
   private hangupsCancelled = 0;
+  private lastCantHearAt = 0;
   private playbackEndsAt = 0;
   private readonly resampler = new Resampler(24000, PHONE_RATE);
   private outgoing = Buffer.alloc(0);
@@ -416,6 +417,7 @@ export class GeminiCallAgent {
         this.nudges = 0;
         this.appendTranscript("caller", content.inputTranscription.text);
         this.callerSpokeAfterGoodbye(content.inputTranscription.text);
+        this.checkCallerHearsUs();
       }
     }
     for (const call of message.toolCall?.functionCalls ?? []) {
@@ -509,6 +511,20 @@ export class GeminiCallAgent {
     this.outgoing = Buffer.alloc(0);
     this.playbackEndsAt = Date.now();
     this.media?.sendControl({ type: "clear" });
+  }
+
+  /**
+   * The caller says they cannot hear the AI ("awaaz nahi aa rahi", "hello?" again and again):
+   * tell the phone, which undoes whatever it did to keep its own speaker quiet. That is the one
+   * failure the phone cannot see by itself (the AI's voice plays, but not into the call).
+   */
+  private checkCallerHearsUs(): void {
+    if (!callerCannotHear(this.transcript)) return;
+    const now = Date.now();
+    if (now - this.lastCantHearAt < 15_000) return;
+    this.lastCantHearAt = now;
+    console.warn(`agent ${this.options.callId}: the caller says they cannot hear the AI; telling the phone`);
+    this.media?.sendControl({ type: "caller_cant_hear" });
   }
 
   /**
@@ -825,6 +841,17 @@ const TOOLS: FunctionDeclaration[] = [
     parameters: { type: Type.OBJECT, properties: {} },
   },
 ];
+
+const CANT_HEAR = /(aawaz|awaaz|awaz|avaaz|आवाज़|आवाज)\s*(nahi|nahin|nhi|नहीं|नही)\s*(aa|आ)|sunai\s*(nahi|nahin|nhi)|सुनाई\s*नहीं|can'?t hear|cannot hear|not audible/i;
+const HELLO_ONLY = /^\W*(h[ae]l+o+|हेलो|हैलो|हलो|हेल्लो)[\W\s]*(h[ae]l+o+|हेलो|हैलो|हलो)?\W*$/i;
+
+/** The caller complains they cannot hear, or only said "hello" in their last two turns. */
+export function callerCannotHear(transcript: TranscriptLine[]): boolean {
+  const caller = transcript.filter((l) => l.role === "caller").slice(-2).map((l) => l.text.trim());
+  if (!caller.length) return false;
+  if (CANT_HEAR.test(caller.at(-1)!)) return true;
+  return caller.length === 2 && caller.every((t) => HELLO_ONLY.test(t));
+}
 
 /** All samples zero: a muted capture path gives exact zeros, a real phone line never does. */
 function isDigitalSilence(pcm: Buffer): boolean {

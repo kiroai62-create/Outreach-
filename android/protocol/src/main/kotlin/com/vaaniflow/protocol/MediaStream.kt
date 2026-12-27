@@ -35,4 +35,10 @@ object MediaStream {
         val type = (json.parseToJsonElement(text) as? JsonObject)?.get("type") as? JsonPrimitive
         type?.content == "clear"
     }.getOrDefault(false)
+
+    /** The server says the caller cannot hear the AI (they keep saying "hello", "awaaz nahi aa rahi"). */
+    fun isCallerCantHearMessage(text: String): Boolean = runCatching {
+        val type = (json.parseToJsonElement(text) as? JsonObject)?.get("type") as? JsonPrimitive
+        type?.content == "caller_cant_hear"
+    }.getOrDefault(false)
 }

@@ -138,6 +138,8 @@ export class MediaRelay {
           if (session.device) sendJson(session.device, { type: "clear" });
           for (const monitor of session.monitors) sendJson(monitor, { type: "clear" });
         }
+        // The AI's caller says they cannot hear it: the phone undoes its speaker silencing.
+        if (message?.type === "caller_cant_hear" && session.device) sendJson(session.device, { type: "caller_cant_hear" });
       });
       ws.on("close", () => {
         if (session.client !== ws) return;
