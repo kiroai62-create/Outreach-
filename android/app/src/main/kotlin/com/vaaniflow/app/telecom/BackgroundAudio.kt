@@ -21,7 +21,17 @@ object BackgroundAudio {
     /** Written by app 1.2.6 (per app version); still means "broken on this phone". */
     private const val KEY_OLD = "background_broken_in_version"
 
+    /**
+     * Phone makers whose phones are known to give a call in background audio processing no audio
+     * at all (both ways silent; seen on a Poco Pad with HyperOS on 27 Dec). Not tried there.
+     */
+    private val KNOWN_SILENT = setOf("xiaomi", "redmi", "poco", "motorola")
+
+    fun knownSilent(): Boolean =
+        Build.MANUFACTURER.lowercase() in KNOWN_SILENT || Build.BRAND.lowercase() in KNOWN_SILENT
+
     fun broken(context: Context): Boolean {
+        if (knownSilent()) return true
         val prefs = prefs(context)
         if (prefs.contains(KEY_OLD)) {
             prefs.edit().remove(KEY_OLD).putString(KEY_BROKEN_ON, Build.FINGERPRINT).apply()

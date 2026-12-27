@@ -53,6 +53,7 @@ class CallAudioEngine(private val context: Context?) {
         .connectTimeout(10, TimeUnit.SECONDS)
         .build()
     private val silencer = HandsetSilencer(context)
+    private val presence = CallPresence(context)
 
     @Volatile
     private var session: Session? = null
@@ -89,6 +90,7 @@ class CallAudioEngine(private val context: Context?) {
             .put("callId", s.target.callId)
             .put("audioMs", SystemClock.elapsedRealtime() - s.startedAt)
             .put("callerHeard", s.callerHeard)
+            .put("peak", s.maxPeak)
             .put("foreground", s.isForeground)
     }
 
@@ -105,6 +107,14 @@ class CallAudioEngine(private val context: Context?) {
             private set
         @Volatile var callerHeard = false
             private set
+        /** Loudest caller sample since the audio started (0..32767), for the call log. */
+        @Volatile var maxPeak = 0
+            private set
+        /** 20 ms frames with speech-level sound since the audio started on this route. */
+        private var speechFrames = 0
+        private var speechFramesTotal = 0L
+        private var framesCaptured = 0L
+        private var playedMs = 0L
         val isForeground: Boolean get() = foreground
         @Volatile private var socket: WebSocket? = null
         @Volatile private var foreground = target.foreground
@@ -155,6 +165,8 @@ class CallAudioEngine(private val context: Context?) {
             // The new route is judged on its own: the app checks again whether the caller is heard.
             startedAt = SystemClock.elapsedRealtime()
             callerHeard = false
+            speechFrames = 0
+            maxPeak = 0
             Log.i(TAG, "${target.callId}: call is now ${if (value) "an ordinary call" else "in background processing"}; rebuilding audio")
             HelperLog.note("call is now ${if (value) "an ordinary call" else "in background processing"}")
             applyMode()
@@ -210,7 +222,10 @@ class CallAudioEngine(private val context: Context?) {
             synchronized(recordLock) { runCatching { record.release() } }
             synchronized(trackLock) { runCatching { track.release() } }
             Log.i(TAG, "audio stopped for ${target.callId}")
-            HelperLog.note("call ${target.callId.takeLast(6)}: audio stopped (caller heard: ${lastSoundAt != 0L})")
+            HelperLog.note(
+                "call ${target.callId.takeLast(6)}: audio stopped; caller speech ${speechFramesTotal * 20 / 1000} s of " +
+                    "${framesCaptured * 20 / 1000} s captured (loudest $maxPeak), AI voice played ${playedMs / 1000} s",
+            )
         }
 
         private fun connect() {
@@ -262,9 +277,15 @@ class CallAudioEngine(private val context: Context?) {
                 lastCaptureAt = now
                 // The phone's call volume is at its lowest: the AI gets the caller at a normal level.
                 if (silencer.needsGain) gain.apply(frame, read) else gain.reset()
-                if (hasSound(frame)) {
+                framesCaptured++
+                // Speech-level sound only: a phone whose call path is not connected can still
+                // deliver faint non-zero noise, which must not count as "the caller is heard".
+                val peak = peakOf(frame, read)
+                if (peak > maxPeak) maxPeak = peak
+                if (peak >= SPEECH_PEAK) {
                     lastSoundAt = now
-                    callerHeard = true
+                    speechFramesTotal++
+                    if (++speechFrames >= SPEECH_FRAMES_HEARD) callerHeard = true
                     if (silencer.engaged == null) heardBefore = true
                 }
                 socket?.send(frame.toByteString(0, read))
@@ -424,7 +445,10 @@ class CallAudioEngine(private val context: Context?) {
                 }
 
                 val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(-1L)
-                if (head != lastHead && head >= 0) lastHeadMoveAt = now
+                if (head != lastHead && head >= 0) {
+                    lastHeadMoveAt = now
+                    if (lastHead >= 0 && head > lastHead) playedMs += (head - lastHead) * 1000 / MediaStream.SAMPLE_RATE
+                }
                 val queued = framesWritten - head
                 if (head == lastHead && queued > UNDERRUN_FRAMES && !rebuildTrack && !clearRequested) {
                     if (headStuckSince == 0L) headStuckSince = now
@@ -437,6 +461,31 @@ class CallAudioEngine(private val context: Context?) {
                 lastHead = head
 
                 if (foreground) checkSilencing(now)
+                checkCallStillThere(now)
+            }
+        }
+
+        private var idleSince = 0L
+        private var lastPresenceCheck = 0L
+
+        /**
+         * The app normally stops the audio when the call ends. If that message is lost (the app
+         * was killed, the helper was busy), capture and a playback pinned to the call's output
+         * would stay open with no call, and on tablets the speaker then plays nothing until a
+         * reboot. So the helper also checks with the phone itself and stops on its own.
+         */
+        private fun checkCallStillThere(now: Long) {
+            if (now - lastPresenceCheck < PRESENCE_EVERY_MS) return
+            lastPresenceCheck = now
+            if (presence.inCall() != false) {
+                idleSince = 0L
+                return
+            }
+            if (idleSince == 0L) idleSince = now
+            if (now - idleSince >= NO_CALL_STOP_MS) {
+                HelperLog.note("call ${target.callId.takeLast(6)}: the phone has no call any more; stopping its audio")
+                Thread({ stop(target.callId) }, "callaudio-selfstop").start()
+                idleSince = Long.MAX_VALUE / 2 // once
             }
         }
 
@@ -628,8 +677,8 @@ class CallAudioEngine(private val context: Context?) {
         /** Capture and playback are rebuilt after silencing; give them this long first. */
         const val SILENCE_SETTLE_MS = 1_500L
         /** The caller not heard for this long (AI not speaking) means silencing broke capture. */
-        const val NOT_HEARD_MS = 4_000L
-        const val NOT_HEARD_UNPROVEN_MS = 8_000L
+        const val NOT_HEARD_MS = 6_000L
+        const val NOT_HEARD_UNPROVEN_MS = 10_000L
         /** Heard for this long, and the AI's voice played this long, while silenced: the way works. */
         const val HEARD_OK_MS = 3_000L
         const val PLAYED_OK_MS = 1_500L
@@ -644,11 +693,23 @@ class CallAudioEngine(private val context: Context?) {
             .setChannelMask(channelMask)
             .build()
 
-        /** Any non-zero sample. A muted path gives exact digital zeros; a real line never does. */
-        fun hasSound(frame: ByteArray): Boolean {
-            for (b in frame) if (b.toInt() != 0) return true
-            return false
+        /** A caller sample at least this loud (about -36 dBFS) is speech, not line or DSP noise. */
+        const val SPEECH_PEAK = 500
+        /** About 200 ms of speech-level frames before "the caller is heard" is believed. */
+        const val SPEECH_FRAMES_HEARD = 10
+        const val PRESENCE_EVERY_MS = 2_000L
+        /** No call on the phone for this long: the helper stops the audio by itself. */
+        const val NO_CALL_STOP_MS = 5_000L
+
+        fun peakOf(frame: ByteArray, length: Int): Int {
+            var peak = 0
+            for (i in 0 until length - 1 step 2) {
+                val v = kotlin.math.abs(((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt())
+                if (v > peak) peak = v
+            }
+            return peak
         }
+
 
         /**
          * Makes quiet capture loud enough for speech recognition: a slow gain towards a normal

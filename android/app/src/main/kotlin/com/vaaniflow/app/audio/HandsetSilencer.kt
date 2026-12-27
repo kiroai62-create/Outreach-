@@ -106,8 +106,10 @@ class HandsetSilencer(context: Context?) {
     @Synchronized
     fun failed(): Way? {
         val way = engaged ?: return null
-        HelperLog.note("caller not heard after silencing by ${way.name.lowercase()}; undoing it")
-        runCatching { failedFile(way).writeText("1") }
+        // A caller who simply stays quiet looks the same, so a way is dropped only after failing on two calls.
+        val strikes = failures(way) + 1
+        HelperLog.note("caller not heard after silencing by ${way.name.lowercase()}; undoing it (failure $strikes of $MAX_FAILURES)")
+        runCatching { failedFile(way).writeText(strikes.toString()) }
         if (preferred() == way) runCatching { PREFERRED.delete() }
         release()
         return way
@@ -124,9 +126,9 @@ class HandsetSilencer(context: Context?) {
         engaged = null
     }
 
-    private fun usable(way: Way): Boolean = !failedFile(way).exists() && when (way) {
+    private fun usable(way: Way): Boolean = failures(way) < MAX_FAILURES && when (way) {
         Way.REDIRECT -> Build.VERSION.SDK_INT >= 33
-        Way.MUTE -> !LEGACY_NO_MUTE.exists()
+        Way.MUTE -> true
         Way.LOW -> true
     }
 
@@ -155,16 +157,21 @@ class HandsetSilencer(context: Context?) {
         /** AudioManager.MODE_CALL_REDIRECT (Android 13). */
         private const val MODE_CALL_REDIRECT = 5
         private val VOLUME_FILE = File("/data/local/tmp/vaaniflow_call_volume.json")
-        /** "v2": older versions saved a way after checking only the caller's side; those are ignored. */
-        private val PREFERRED = File("/data/local/tmp/vaaniflow_silence_way_v2")
-        /** Written by version 1.2.0 when muting silenced the caller on this phone. */
-        private val LEGACY_NO_MUTE = File("/data/local/tmp/vaaniflow_no_mute")
+        /**
+         * "v3": older versions judged "the caller is heard" by any non-zero sample, which faint
+         * noise on an unconnected call path also gives. Ways they saved or dropped are ignored.
+         */
+        private val PREFERRED = File("/data/local/tmp/vaaniflow_silence_way_v3")
+        private const val MAX_FAILURES = 2
 
-        private fun failedFile(way: Way) = File("/data/local/tmp/vaaniflow_silence_failed_${way.name.lowercase()}")
+        private fun failedFile(way: Way) = File("/data/local/tmp/vaaniflow_silence_failed_v3_${way.name.lowercase()}")
+
+        private fun failures(way: Way): Int =
+            runCatching { failedFile(way).readText().trim().toInt() }.getOrDefault(if (failedFile(way).exists()) MAX_FAILURES else 0)
 
         /** The way that worked on this phone before, if any. */
         fun preferred(): Way? = runCatching { Way.valueOf(PREFERRED.readText().trim()) }.getOrNull()
-            ?.takeIf { !failedFile(it).exists() }
+            ?.takeIf { failures(it) == 0 }
 
         private fun lowest(am: AudioManager): Int =
             maxOf(1, runCatching { am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrDefault(1))

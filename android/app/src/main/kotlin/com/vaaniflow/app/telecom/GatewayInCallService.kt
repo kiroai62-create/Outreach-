@@ -25,8 +25,11 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass
 class GatewayInCallService : InCallService() {
     companion object {
         private const val TAG = "GatewayInCallService"
-        /** Background processing that delivers only digital silence this long is not working. */
-        private const val SILENT_LIMIT_MS = 4_000L
+        /** Background processing with no speech from the caller this long is taken as not working. */
+        private const val SILENT_LIMIT_MS = 8_000L
+        /** Leaving background processing: look again this often, this many times. */
+        private const val EXIT_CHECK_MS = 1_200L
+        private const val EXIT_TRIES = 3
         private const val CHECK_EVERY_MS = 1_000L
         /** Gives the helper up to about 30 s to start the call's audio. */
         private const val MAX_CHECKS = 30
@@ -98,6 +101,9 @@ class GatewayInCallService : InCallService() {
         }
         CallRegistry.remove(call)
         super.onCallRemoved(call)
+        // No call left: make sure the helper holds no audio open (a lost "stop" used to keep the
+        // capture and the call-output playback alive, and a tablet's speaker then stayed silent).
+        if (calls.isEmpty()) CallAudioBridge.stopAll()
         refresh()
     }
 
@@ -200,16 +206,7 @@ class GatewayInCallService : InCallService() {
                     // phones), but it has no sound here: make it an ordinary call right away.
                     CallDiagnostics.note(callId, "picked up; background audio has no sound on this phone, making it an ordinary call")
                     // Not from inside Telecom's state callback.
-                    main.post {
-                        val latest = CallRegistry.get(callId) ?: return@post
-                        if (CallRegistry.androidState(latest) != Call.STATE_AUDIO_PROCESSING) return@post
-                        runCatching { exitBackgroundAudioProcessing(latest) }
-                            .onFailure {
-                                CallDiagnostics.note(callId, "could not leave background audio processing: ${it.message ?: it}")
-                                // Stay in it rather than leave the call without any audio.
-                                CallAudioBridge.onCallActive(callId, foreground = false)
-                            }
-                    }
+                    main.post { leaveBackgroundAudio(callId, 1) }
                     return
                 }
                 CallDiagnostics.note(callId, "call in background audio processing (phone silent)")
@@ -217,6 +214,25 @@ class GatewayInCallService : InCallService() {
                 watchBackgroundAudio(callId)
             }
         }
+    }
+
+    /**
+     * Moves an AI call out of background processing into an ordinary call, and checks that it
+     * really moved: Telecom can ignore the request without an error. The call becoming ACTIVE runs
+     * [syncCallAudio], which streams it as an ordinary call with the handset silenced.
+     */
+    private fun leaveBackgroundAudio(callId: String, attempt: Int) {
+        val call = CallRegistry.get(callId) ?: return
+        if (!CallRegistry.isAiOwned(callId) || CallRegistry.androidState(call) != Call.STATE_AUDIO_PROCESSING) return
+        if (attempt > EXIT_TRIES) {
+            CallDiagnostics.note(callId, "phone kept the call in background audio processing; streaming it that way")
+            CallAudioBridge.onCallActive(callId, foreground = false)
+            return
+        }
+        runCatching { exitBackgroundAudioProcessing(call) }
+            .onSuccess { CallDiagnostics.note(callId, "asked to leave background audio processing (try $attempt)") }
+            .onFailure { CallDiagnostics.note(callId, "could not leave background audio processing (try $attempt): ${it.message ?: it}") }
+        main.postDelayed({ leaveBackgroundAudio(callId, attempt + 1) }, EXIT_CHECK_MS)
     }
 
     /**
@@ -261,14 +277,8 @@ class GatewayInCallService : InCallService() {
         }
         watched.remove(callId)
         BackgroundAudio.markBroken(this)
-        CallDiagnostics.note(callId, "background audio processing gave only silence for ${SILENT_LIMIT_MS / 1000} s; switching to an ordinary call")
-        main.post {
-            val latest = CallRegistry.get(callId) ?: return@post
-            if (CallRegistry.androidState(latest) != Call.STATE_AUDIO_PROCESSING) return@post
-            // The call becomes ACTIVE; syncCallAudio then streams it as an ordinary call.
-            runCatching { exitBackgroundAudioProcessing(latest) }
-                .onFailure { CallDiagnostics.note(callId, "could not leave background audio processing: ${it.message ?: it}") }
-        }
+        CallDiagnostics.note(callId, "no speech from the caller in background audio processing for ${SILENT_LIMIT_MS / 1000} s (loudest ${audio.optInt("peak")}); switching to an ordinary call")
+        main.post { leaveBackgroundAudio(callId, 1) }
     }
 
     /**

@@ -96,6 +96,13 @@ object CallAudioBridge {
         }
     }
 
+    /** Stops any call audio the helper still runs (no call is left on the phone). */
+    fun stopAll() {
+        val context = appContext ?: return
+        // Same worker as onCallActive: a call that starts later is started after this stop.
+        worker.execute { ShellClient(context).stop("") }
+    }
+
     /** Keeps the CPU and Wi-Fi awake while the AI talks: a sleeping radio drops the call audio. */
     private fun hold(context: Context, callId: String) {
         synchronized(streaming) {
