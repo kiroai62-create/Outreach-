@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { DEVSARUN } from "./clinic.js";
 import { createGatewayServer } from "./server.js";
 
-const dataDir = process.env.DATA_DIR ?? "data";
+// Railway: the attached volume holds the data wherever it is mounted, and the generated domain is
+// the public address (phone pairing QR). Elsewhere nothing changes.
+const onRailway = Boolean(process.env.RAILWAY_ENVIRONMENT_NAME || process.env.RAILWAY_PROJECT_ID);
+const railwayVolume = process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim();
+const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
+const dataDir = railwayVolume || process.env.DATA_DIR || "data";
 const apiKey = process.env.HTTP_GATEWAY_API_KEY?.trim() || savedOrNewApiKey(dataDir);
 
 // Bot-Hosting / Pterodactyl hand the app its port in SERVER_PORT.
@@ -21,7 +26,7 @@ const gateway = createGatewayServer({
   agentModel: process.env.GEMINI_LIVE_MODEL,
   agentOwnerName: process.env.AGENT_OWNER_NAME,
   dataDir,
-  publicUrl: process.env.PUBLIC_URL,
+  publicUrl: process.env.PUBLIC_URL || (railwayDomain ? `https://${railwayDomain}` : undefined),
   docsUrl: process.env.DOCS_URL,
   whatsappGatewayUrl: process.env.WHATSAPP_GATEWAY_URL,
   whatsappApiSecret: process.env.WHATSAPP_API_SECRET,
@@ -37,6 +42,8 @@ const gateway = createGatewayServer({
   bookingUrl: process.env.BOOKING_URL,
 });
 
+const login = consoleLogin();
+
 gateway.httpServer.listen(port, host, () => {
   const brand = gateway.config.get("brandName") ?? "DevsArun Outreach";
   console.log(`${brand} server listening on http://${host}:${port}`);
@@ -45,6 +52,11 @@ gateway.httpServer.listen(port, host, () => {
       ? `AI assistant ready (${gateway.agents.model}); console: /console`
       : "AI assistant off until an AI key is set (GEMINI_API_KEY, or console → AI providers / Settings)",
   );
+  if (onRailway && !railwayVolume) {
+    console.warn("WARNING: no volume is attached. Everything (login, phone pairing, WhatsApp, campaigns) is lost on the next deploy.");
+    console.warn("Railway: right-click the service → Attach volume (any mount path), then redeploy.");
+  }
+  if (login) printLogin(login);
 });
 
 // Docker/systemd stop: close the WhatsApp sockets and the HTTP server cleanly.
@@ -54,6 +66,41 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     gateway.httpServer.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5_000).unref();
   });
+}
+
+/**
+ * The first console login without a browser setup step:
+ *  - ADMIN_EMAIL + ADMIN_PASSWORD (any host): that admin is made, or gets this password.
+ *  - Railway with no account yet: an admin with a random password is made and shown in the log once.
+ */
+function consoleLogin(): { email: string; password?: string; action: string } | undefined {
+  const email = process.env.ADMIN_EMAIL?.trim().toLowerCase() || "";
+  const password = process.env.ADMIN_PASSWORD ?? "";
+  if (email && password) {
+    if (password.length < 8 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+      console.error("ADMIN_EMAIL / ADMIN_PASSWORD ignored: use a valid email and a password of at least 8 characters.");
+      return undefined;
+    }
+    const action = gateway.auth.ensureAdmin(email, password);
+    return { email, action };
+  }
+  if (!onRailway || !gateway.auth.setupRequired) return undefined;
+  const made = { email: email || "admin@devsarun.io", password: randomBytes(12).toString("base64url") };
+  gateway.auth.ensureAdmin(made.email, made.password);
+  return { ...made, action: "created" };
+}
+
+function printLogin(login: { email: string; password?: string; action: string }): void {
+  const url = process.env.PUBLIC_URL || (railwayDomain ? `https://${railwayDomain}` : "");
+  const line = "=".repeat(64);
+  console.log(line);
+  console.log(`Console login ${login.action === "created" ? "created" : login.action === "updated" ? "password updated" : "ready"}`);
+  if (url) console.log(`  Open:     ${url.replace(/\/+$/, "")}/console`);
+  else console.log("  Open:     your app address + /console (Railway: Settings → Networking → Generate Domain)");
+  console.log(`  Email:    ${login.email}`);
+  console.log(`  Password: ${login.password ?? "the ADMIN_PASSWORD variable"}`);
+  if (login.password) console.log("  Shown only now. Change it in the console (Account), or set ADMIN_EMAIL and ADMIN_PASSWORD.");
+  console.log(line);
 }
 
 /**

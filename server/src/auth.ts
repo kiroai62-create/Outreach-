@@ -168,6 +168,24 @@ export class AuthService {
     return { token, expiresAt };
   }
 
+  /**
+   * Hosts set up without a browser (Railway): makes this admin, or sets the password of the admin
+   * with this email, so the owner can always get back in by changing a variable and restarting.
+   */
+  ensureAdmin(email: string, password: string): "created" | "updated" | "unchanged" {
+    const normalized = email.trim().toLowerCase();
+    const row = this.db.prepare("SELECT id, password_hash FROM users WHERE email = ? AND role = 'admin'").get(normalized) as { id: string; password_hash: string } | undefined;
+    if (row) {
+      // Same password: keep everyone signed in across restarts.
+      if (verifyPassword(password, row.password_hash)) return "unchanged";
+      this.setPassword(row.id, password);
+      return "updated";
+    }
+    const added = this.addUser(normalized, password);
+    if (added === "exists") throw new Error(`${normalized} is already used by a customer login`);
+    return "created";
+  }
+
   adminExists(): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").get());
   }

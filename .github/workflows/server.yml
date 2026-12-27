@@ -3,9 +3,9 @@ name: Server
 on:
   push:
     branches: [main]
-    paths: ["server/**", "index.js", "package.json", ".github/workflows/server.yml"]
+    paths: ["server/**", "index.js", "package.json", "Dockerfile", "deploy/docker/**", ".github/workflows/server.yml"]
   pull_request:
-    paths: ["server/**", "index.js", "package.json", ".github/workflows/server.yml"]
+    paths: ["server/**", "index.js", "package.json", "Dockerfile", "deploy/docker/**", ".github/workflows/server.yml"]
   workflow_dispatch:
 
 permissions:
@@ -54,3 +54,35 @@ jobs:
           echo
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:25565/v1/agent)" = "401"
           echo "Bot-Hosting style start OK"
+
+  # The same way Railway runs it: the Dockerfile, a volume owned by root, Railway's variables.
+  railway-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t outreach .
+      - name: Start like Railway, log in with the printed password, restart and log in again
+        run: |
+          mkdir -p "$RUNNER_TEMP/vol" && sudo chown root:root "$RUNNER_TEMP/vol"
+          run() {
+            docker run -d --name app -p 8080:8080 -e PORT=8080 \
+              -e RAILWAY_ENVIRONMENT_NAME=production -e RAILWAY_PUBLIC_DOMAIN=outreach.up.railway.app \
+              -e RAILWAY_VOLUME_MOUNT_PATH=/vol -v "$RUNNER_TEMP/vol:/vol" outreach
+            for i in $(seq 1 60); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 1; done
+            docker logs app
+          }
+          run
+          # The server process itself (pid 1) runs as vaaniflow, not root.
+          test "$(docker exec app awk '/^Uid:/ {print $2}' /proc/1/status)" = "$(docker exec app id -u vaaniflow)"
+          sudo test -f "$RUNNER_TEMP/vol/gateway.db"
+          EMAIL=$(docker logs app 2>&1 | awk '/Email:/ {print $2}')
+          PASS=$(docker logs app 2>&1 | awk '/Password:/ {print $2}')
+          docker logs app 2>&1 | grep -q "https://outreach.up.railway.app/console"
+          login() { curl -sf -H 'content-type: application/json' -d "{\"email\":\"$EMAIL\",\"password\":\"$PASS\"}" http://127.0.0.1:8080/v1/auth/login | grep -q '"authenticated":true'; }
+          login
+          docker rm -f app
+          run
+          if docker logs app 2>&1 | grep -q "Password:"; then echo "a second login was made"; exit 1; fi
+          login
+          echo "Railway style start OK"
+
